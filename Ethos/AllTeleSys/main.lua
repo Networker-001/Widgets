@@ -24,7 +24,7 @@
 ####################################################################################
 #                                                                                  #
 #   LIZENZ (MIT License):                                                          #
-#   Copyright (c) 2026 [Dein Name / Nickname]                                      #
+#   Copyright (c) 2026 Networker_001                                               #
 #                                                                                  #
 #   Hiermit wird unentgeltlich jeder Person, die eine Kopie dieser Software und    #
 #   der zugehoerigen Dokumentationen (die "Software") erhaelt, die Erlaubnis       #
