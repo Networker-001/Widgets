@@ -9,7 +9,8 @@ Willkommen in meiner Sammlung von Lua-Widgets für FrSky Ethos und die RadioMast
 | Vorschau | Widget Name | Beschreibung | Datei / Ordner |
 | :--- | :--- | :--- | :--- |
 | <img src="./ethos/BigLed/Images/BIGLed 1.png" width="250" alt="Big LED XXL Vorschau"> | **Big LED XXL** | Große Schrift für Ethos mit Schwellwerten ohne Performance-Probleme. | [Zum Ordner](./ethos/BigLed/)<br>[main.lua](./ethos/BigLed/main.lua) |
-| <img src="./ethos/alltelemetrie/alltelemetrie_ethos.jpg" width="250" alt="Alltelemetrie Vorschau"> | **Alltelemetrie** | Übersicht alle externen Sensoren. Neue Einstellungen und Sortierung| [Zum Ordner](./ethos/alltelemetrie/)<br>[main.lua](./ethos/alltelemetrie/main.lua) |
+| <img src="./ethos/alltelemetrie/alltelemetrie_ethos.jpg" width="250" alt="Alltelemetrie Vorschau"> | **Alltelemetrie** | Übersicht alle externen Sensoren als Widget. Neue Einstellungen und Sortierung| [Zum Ordner](./ethos/alltelemetrie/)<br>[main.lua](./ethos/alltelemetrie/main.lua) |
+| <img src="./ethos/alltelemetrie/alltelemetrie_ethos.jpg" width="250" alt="Alltelemetrie Vorschau"> | **AllTeleSys** | Übersicht alle externen Sensoren als Systemfenster| [Zum Ordner](./ethos/AllTeleSys/)<br>[main.lua](./ethos/AllTeleSys/main.lua) |
 ---
 
 ## RadioMaster TX16S Widgets
