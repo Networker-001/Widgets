@@ -43,6 +43,7 @@
 ####################################################################################
 ]]
 
+
 -- Sensoren, die komplett ausgeblendet werden (z. B. reine Funklink-Werte)
 local ignore_sensors = {
     ["RSSI"] = true, ["Rssi"] = true, ["1RSS"] = true, ["2RSS"] = true,
@@ -56,29 +57,13 @@ local ignore_sensors = {
 ====================================================================================
   ANLEITUNG: SO FUNKTIONIERT DIE SORTIERUNG & SO FUEGST DU NEUE SENSOREN HINZU
 ====================================================================================
+  - 100 bis 199 = Block 1: Akku & Antrieb (Spannung, Strom, mAh, Watt, Drehzahl)
+  - 200 bis 299 = Block 2: GPS & Flugdaten (GPS, Speed, Hoehe, Vario, Dist, RTH, Kurs)
+  - 300 bis 399 = Block 3: Lage, System & Temperatur (FM, Pitch/Roll/Yaw, Temp)
+  - 400         = Block 4: Rest (alles, was nirgends zugeordnet werden konnte)
 
-  1. WIE DIE SORTIERUNG FUNKTIONIERT (3-Stufen-System):
-     Jeder gefundene Sensor bekommt eine Sortier-Zahl (Rang). Je kleiner die Zahl,
-     desto weiter oben steht der Sensor:
-       - 100 bis 199 = Block 1: Akku & Antrieb (Spannung, Strom, mAh, Watt, Drehzahl)
-       - 200 bis 299 = Block 2: GPS & Flugdaten (GPS, Speed, Hoehe, Vario, Dist, RTH, Kurs, Sats)
-       - 300 bis 399 = Block 3: Lage, System & Temperatur (Flugmodus, Pitch/Roll/Yaw, Temp)
-       - 400         = Block 4: Rest (alles, was nirgends zugeordnet werden konnte)
-
-     Innerhalb eines Blocks bestimmt die Zehner-/Einerstelle die genaue Reihenfolge
-     (z. B. kommt 110 "VFAS" immer vor 130 "Curr" und 140 "Capa").
-     Haben zwei Sensoren dieselbe Zahl, werden sie untereinander alphabetisch sortiert.
-
-  2. SO FUEGST DU EINEN NEUEN SENSORNAMEN HINZU:
-     Schritt 1: Suche dir in der Tabelle "exact_rank" unten den passenden Themenblock
-                (1xx, 2xx oder 3xx) und die gewuenschte Position aus.
-     Schritt 2: Fuege eine neue Zeile nach genau diesem Muster ein:
-                ["ExakterSensorName"] = 255,
-                WICHTIG:
-                - Auf exakte Gross-/Kleinschreibung achten (wie in ETHOS angezeigt)!
-                - Das Komma am Ende der Zeile nicht vergessen!
-     Schritt 3: Falls du eine aeltere ETHOS-Version (< 26.1) nutzt, trage den Namen
-                zusaetzlich auch weiter unten in die Liste "fallback_names" ein.
+  Neuen Namen hinzufuegen: In "exact_rank" einfuegen nach dem Muster:
+  ["SensorName"] = 255,
 ====================================================================================
 ]]
 
@@ -115,7 +100,7 @@ local exact_rank = {
     ["AccX"] = 340, ["AccY"] = 342, ["AccZ"] = 344
 }
 
--- Stufe C (Fallback): Sortier-Rang anhand der Sensor-Einheit, falls der Name unbekannt ist
+-- Stufe C (Fallback): Sortier-Rang anhand der Sensor-Einheit
 local unit_rank = {
     ["V"] = 128, ["mV"] = 128,
     ["A"] = 135, ["mA"] = 135,
@@ -130,7 +115,6 @@ local unit_rank = {
     ["g"] = 345
 }
 
--- Nur noetig als Fallback fuer aeltere ETHOS-Versionen ohne system.getSources()
 local fallback_names = {
     "VFAS", "Vfas", "Voltage", "Spannung", "RxBt", "Bat", "Batt", "LiPo",
     "Cels", "Cells", "Zellen", "Curr", "Current", "Strom", "Capa", "Consumption", "Verbrauch",
@@ -159,21 +143,18 @@ local SORT_LABELS = {
     [2] = "Sort: ETHOS"
 }
 
--- Ermittelt den Sortier-Rang: Stufe A (exakter Name) -> Stufe B (Teilwort) -> Stufe C (Einheit)
 local function getSensorRank(name, src)
     if exact_rank[name] then
         return exact_rank[name]
     end
 
     local lower = string.lower(name)
-    -- 1xx: Akku & Antrieb
     if string.find(lower, "volt") or string.find(lower, "spg") or string.find(lower, "vfas") then return 118 end
     if string.find(lower, "cell") or string.find(lower, "zell") then return 119 end
     if string.find(lower, "curr") or string.find(lower, "strom") or string.find(lower, "amp") then return 134 end
     if string.find(lower, "capa") or string.find(lower, "verbr") or string.find(lower, "mah") then return 144 end
     if string.find(lower, "rpm") or string.find(lower, "dreh") then return 174 end
 
-    -- 2xx: GPS & Flugdaten
     if string.find(lower, "gps") then return 215 end
     if string.find(lower, "spd") or string.find(lower, "speed") or string.find(lower, "geschw") then return 224 end
     if string.find(lower, "alt") or string.find(lower, "hoehe") then return 234 end
@@ -183,10 +164,8 @@ local function getSensorRank(name, src)
     if string.find(lower, "bear") or string.find(lower, "peil") or string.find(lower, "hdg") or string.find(lower, "kurs") then return 263 end
     if string.find(lower, "sat") then return 272 end
 
-    -- 3xx: Temperatur & System
     if string.find(lower, "temp") or string.find(lower, "tmp") then return 335 end
 
-    -- Stufe C: Fallback ueber die Einheit des Sensors
     if src.unit then
         local u = src:unit()
         if type(u) == "string" then
@@ -349,8 +328,7 @@ local function create()
         lastPageSwitch = os.clock(),
         currentPage = 1,
         totalPages = 1,
-        dateStr = "",
-        statusMsg = ""
+        dateStr = ""
     }
 end
 
@@ -364,7 +342,6 @@ local function wakeup(tool)
         tool.needRedraw = true
     end
 
-    -- Alle 0.50 Sekunden Werte aktualisieren (am Boden ideal und sehr sparsam)
     if (now - tool.lastRefresh) >= 0.50 then
         tool.lastRefresh = now
         if refreshValues(tool) then
@@ -380,8 +357,7 @@ local function wakeup(tool)
             end
         end
     end
-
-    -- Auto-Paging alle 6 Sekunden (wird bei manuellem Blaettern zurueckgesetzt)
+    --[[
     if tool.totalPages > 1 and (now - tool.lastPageSwitch) > 6.0 then
         tool.currentPage = tool.currentPage + 1
         if tool.currentPage > tool.totalPages then
@@ -390,7 +366,7 @@ local function wakeup(tool)
         tool.lastPageSwitch = now
         tool.needRedraw = true
     end
-
+    ]]
     if tool.needRedraw then
         tool.needRedraw = false
         lcd.invalidate()
@@ -414,12 +390,11 @@ local function paint(tool)
 
     lcd.font(FONT_STD_BOLD or FONT_STD)
     lcd.color(COL_WHITE)
-    lcd.drawText(10, 9, "AllTelemetrie")
+    lcd.drawText(10, 9, "AllTeleSys")
 
-    -- Aktiver Sortiermodus im Header
     lcd.font(FONT_S)
     lcd.color(COL_MUTED)
-    lcd.drawText(200, 11, SORT_LABELS[tool.sortMode or 0])
+    lcd.drawText(130, 11, SORT_LABELS[tool.sortMode or 0])
 
     if tool.dateStr ~= "" then
         lcd.font(FONT_S)
@@ -427,7 +402,7 @@ local function paint(tool)
         lcd.drawText(w - 10, 11, tool.dateStr, RIGHT)
     end
 
-    -- 3. Footer-Leiste mit Bedienhinweisen & Seitenanzeige
+    -- 3. Footer-Leiste
     local footer_h = 24
     local footer_y = h - footer_h
     lcd.color(COL_FOOTER)
@@ -453,19 +428,17 @@ local function paint(tool)
         return
     end
 
-    -- 5. Spalten im Vollbild (800x480 auf X20S -> automatisch 2 oder 3 Spalten)
+    -- 5. Spalten: Maximal 2 Spalten, damit sich Name und Wert nie ueberlappen
     local cols = 1
-    if usable_w >= 540 and count > 14 then
-        cols = 3
-    elseif usable_w >= 280 and count > 6 then
+    if usable_w >= 320 and count > 6 then
         cols = 2
     end
 
     local row_h = 24
     local font = FONT_STD
-    if count > 36 then
-        row_h = 20
-        font = FONT_S
+    if count > 28 then
+       -- row_h = 20
+      --  font = FONT_S
     end
 
     local max_rows = math.max(1, math.floor(usable_h / row_h))
@@ -493,14 +466,14 @@ local function paint(tool)
 
         if row_idx % 2 == 0 then
             lcd.color(COL_ROW_ALT)
-            lcd.drawFilledRectangle(cx, cy, col_w - 8, row_h - 2)
+            lcd.drawFilledRectangle(cx, cy, col_w - 10, row_h - 2)
         end
 
         lcd.color(COL_NAME)
         lcd.drawText(cx + 6, cy + 2, s.display_name)
 
         lcd.color(s.lost and COL_LOST or COL_GOLD)
-        lcd.drawText(cx + col_w - 14, cy + 2, s.val, RIGHT)
+        lcd.drawText(cx + col_w - 16, cy + 2, s.val, RIGHT)
 
         display_counter = display_counter + 1
     end
@@ -511,11 +484,10 @@ local function paint(tool)
     lcd.drawText(w - 10, footer_y + 4, string.format("Sensoren: %d | Seite %d/%d", count, tool.currentPage, total_pages), RIGHT)
 end
 
--- Tasten- und Touch-Steuerung im System-Tool
 local function event(tool, category, value, x, y)
-    -- 1. Drehrad (Encoder) oder Page-Tasten -> Seite blaettern
     if category == EVT_KEY then
         if value == KEY_ROTARY_RIGHT or value == KEY_PAGE_NEXT or value == KEY_DOWN then
+            
             if tool.totalPages > 1 then
                 tool.currentPage = tool.currentPage + 1
                 if tool.currentPage > tool.totalPages then tool.currentPage = 1 end
@@ -532,31 +504,25 @@ local function event(tool, category, value, x, y)
             end
             return true
         elseif value == KEY_ENTER_BREAK then
-            -- Kurzer Druck auf Enter -> Sortiermodus umschalten
             tool.sortMode = ((tool.sortMode or 0) + 1) % 3
             tool.needScan = true
             tool.needRedraw = true
             return true
         elseif value == KEY_ENTER_LONG then
-            -- Langer Druck auf Enter -> Rescan
             tool.needScan = true
             tool.needRedraw = true
             return true
         elseif value == KEY_RTN_BREAK or value == KEY_EXIT_BREAK then
-            -- Tool sauber schliessen
             system.exit()
             return true
         end
     end
 
-    -- 2. Touch-Bedienung auf dem Display
     if category == EVT_TOUCH and value == TOUCH_END then
         if y and y <= 40 then
-            -- Tippen auf oberen Header -> Rescan
             tool.needScan = true
             tool.needRedraw = true
         else
-            -- Tippen auf Inhaltsbereich -> Sortiermodus wechseln
             tool.sortMode = ((tool.sortMode or 0) + 1) % 3
             tool.needScan = true
             tool.needRedraw = true
@@ -571,7 +537,6 @@ local function close(tool)
     tool.sources = nil
 end
 
--- Laedt ein eingebautes ETHOS System-Icon (keine eigene PNG-Datei noetig)
 local function loadToolIcon()
     local candidates = {
         "FLASH:/bitmaps/system/telemetry.png",
@@ -590,7 +555,7 @@ end
 
 local function init()
     system.registerSystemTool({
-        name = "AllTelemetry",
+        name = "AllTeleSys",
         icon = loadToolIcon(),
         create = create,
         wakeup = wakeup,
