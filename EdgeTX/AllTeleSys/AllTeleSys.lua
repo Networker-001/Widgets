@@ -2,13 +2,9 @@
 --[[
 ####################################################################################
 #                                                                                  #
-#   AllTeleSys - Universal Telemetry System Tool fuer EdgeTX (z. B. TX16S)         #
+#   AllTeleSys - Universal Telemetry System Tool fuer EdgeTX 2.11 / 2.12+          #
 #                                                                                  #
 ####################################################################################
-#                                                                                  #
-#   BESCHREIBUNG:                                                                  #
-#   Vollbild-Telemetrie-Monitor im SYS-Menue (Tools) im Dark-Blue/Gold-Design.     #
-#   0 Prozent CPU- und RAM-Last im Flug, da das Tool nur bei Bedarf startet.       #
 #                                                                                  #
 #   BEDIENUNG IM TOOL:                                                             #
 #   - Drehrad / Page-Tasten : Seite manuell blaettern                              #
@@ -18,12 +14,11 @@
 #                                                                                  #
 #   INSTALLATION (EdgeTX):                                                         #
 #   Datei als /SCRIPTS/TOOLS/AllTeleSys.lua auf der SD-Karte ablegen.              #
-#   (Ab EdgeTX 2.10 alternativ auch als /SCRIPTS/TOOLS/AllTeleSys/main.lua)        #
 #                                                                                  #
 ####################################################################################
 #                                                                                  #
 #   LIZENZ (MIT License):                                                          #
-#   Copyright (c) 2026 Networker_001                                               #
+#   Copyright (c) 2026 [Dein Name / Nickname]                                      #
 #                                                                                  #
 #   Hiermit wird unentgeltlich jeder Person, die eine Kopie dieser Software und    #
 #   der zugehoerigen Dokumentationen (die "Software") erhaelt, die Erlaubnis       #
@@ -42,7 +37,6 @@
 ####################################################################################
 ]]
 
--- EdgeTX Einheiten-Tabelle (Index 1 bis 25)
 local unit_map = {
     "V", "A", "mA", "kts", "m/s", "f/s",
     "km/h", "mph", "m", "ft", "C", "F",
@@ -50,7 +44,6 @@ local unit_map = {
     "g", "deg", "rad", "ml", "fOz", "ml/m", "Hz"
 }
 
--- Blacklist fuer Empfaenger- und Verbindungsdaten
 local ignore_sensors = {
     ["RSSI"] = true, ["Rssi"] = true, ["1RSS"] = true, ["2RSS"] = true,
     ["RQly"] = true, ["RQLY"] = true, ["TQly"] = true, ["TQLY"] = true,
@@ -58,20 +51,6 @@ local ignore_sensors = {
     ["RSNR"] = true, ["Rsnr"] = true, ["TSNR"] = true, ["Tsnr"] = true, ["ANT"] = true,
     ["VFR"]  = true
 }
-
---[[
-====================================================================================
-  ANLEITUNG: SO FUNKTIONIERT DIE SORTIERUNG & SO FUEGST DU NEUE SENSOREN HINZU
-====================================================================================
-  - 100 bis 199 = Block 1: Akku & Antrieb (Spannung, Strom, mAh, Watt, Drehzahl)
-  - 200 bis 299 = Block 2: GPS & Flugdaten (GPS, Speed, Hoehe, Vario, Dist, RTH, Kurs)
-  - 300 bis 399 = Block 3: Lage, System & Temperatur (FM, Pitch/Roll/Yaw, Temp)
-  - 400         = Block 4: Rest (alles, was nirgends zugeordnet werden konnte)
-
-  Neuen Namen hinzufuegen: In "exact_rank" einfuegen nach dem Muster:
-  ["SensorName"] = 255,
-====================================================================================
-]]
 
 local exact_rank = {
     -- 1xx: Akku & Antrieb
@@ -128,19 +107,20 @@ local unit_id_rank = {
     [20] = 265  -- deg
 }
 
-local COL_BG      = lcd.RGB(10, 25, 49)
-local COL_HEADER  = lcd.RGB(20, 46, 86)
-local COL_FOOTER  = lcd.RGB(14, 34, 66)
-local COL_ROW_ALT = lcd.RGB(15, 36, 68)
-local COL_NAME    = lcd.RGB(210, 230, 255)
-local COL_GOLD    = lcd.RGB(255, 195, 35)
-local COL_MUTED   = lcd.RGB(150, 175, 210)
-
 local SORT_LABELS = {
     [1] = "Sort: Themen",
     [2] = "Sort: A-Z",
     [3] = "Sort: Slot-ID"
 }
+
+-- Farben werden erst in init() initialisiert (wichtig fuer EdgeTX 2.12!)
+local COL_BG
+local COL_HEADER
+local COL_FOOTER
+local COL_ROW_ALT
+local COL_NAME
+local COL_GOLD
+local COL_MUTED
 
 local sensors = {}
 local sortMode = 1
@@ -222,26 +202,28 @@ local function scanSensors()
     local found = {}
     local seen_names = {}
 
-    for i = 0, 63 do
-        local sensorData = model.getSensor(i)
-        if sensorData and sensorData.name and sensorData.name ~= "" then
-            local name = sensorData.name
-            if not ignore_sensors[name] then
-                local fieldInfo = getFieldInfo(name)
-                if fieldInfo then
-                    seen_names[name] = (seen_names[name] or 0) + 1
-                    local occ = seen_names[name]
-                    local exact_id = fieldInfo.id + (occ - 1)
-                    found[#found + 1] = {
-                        id = exact_id,
-                        raw_name = name,
-                        display_name = name,
-                        occurence = occ,
-                        slot = i,
-                        unitId = sensorData.unit,
-                        rank = getSensorRank(name, sensorData.unit),
-                        val = "---"
-                    }
+    if model and model.getSensor then
+        for i = 0, 63 do
+            local sensorData = model.getSensor(i)
+            if sensorData and sensorData.name and sensorData.name ~= "" then
+                local name = sensorData.name
+                if not ignore_sensors[name] then
+                    local fieldInfo = getFieldInfo(name)
+                    if fieldInfo then
+                        seen_names[name] = (seen_names[name] or 0) + 1
+                        local occ = seen_names[name]
+                        local exact_id = fieldInfo.id + (occ - 1)
+                        found[#found + 1] = {
+                            id = exact_id,
+                            raw_name = name,
+                            display_name = name,
+                            occurence = occ,
+                            slot = i,
+                            unitId = sensorData.unit,
+                            rank = getSensorRank(name, sensorData.unit),
+                            val = "---"
+                        }
+                    end
                 end
             end
         end
@@ -286,6 +268,23 @@ local function refreshValues()
 end
 
 local function init()
+    if lcd and lcd.RGB then
+        COL_BG      = lcd.RGB(10, 25, 49)
+        COL_HEADER  = lcd.RGB(20, 46, 86)
+        COL_FOOTER  = lcd.RGB(14, 34, 66)
+        COL_ROW_ALT = lcd.RGB(15, 36, 68)
+        COL_NAME    = lcd.RGB(210, 230, 255)
+        COL_GOLD    = lcd.RGB(255, 195, 35)
+        COL_MUTED   = lcd.RGB(150, 175, 210)
+    else
+        COL_BG      = DARKBLUE
+        COL_HEADER  = BLUE
+        COL_FOOTER  = DARKBLUE
+        COL_ROW_ALT = DARKGREY
+        COL_NAME    = WHITE
+        COL_GOLD    = YELLOW
+        COL_MUTED   = LIGHTGREY
+    end
     needScan = true
     lastPageSwitch = getTime()
 end
@@ -293,44 +292,41 @@ end
 local function run(event, touchState)
     local now = getTime()
 
-    -- 1. Beenden bei RTN / EXIT
-    if event == EVT_VIRTUAL_EXIT then
-        return 2
+    -- Beenden bei RTN / EXIT
+    if event and event ~= 0 then
+        if (EVT_VIRTUAL_EXIT and event == EVT_VIRTUAL_EXIT) or (EVT_EXIT_BREAK and event == EVT_EXIT_BREAK) then
+            return 2
+        elseif (EVT_VIRTUAL_NEXT and event == EVT_VIRTUAL_NEXT) or (EVT_VIRTUAL_NEXT_PAGE and event == EVT_VIRTUAL_NEXT_PAGE) then
+            if totalPages > 1 then
+                currentPage = currentPage + 1
+                if currentPage > totalPages then currentPage = 1 end
+                lastPageSwitch = now
+            end
+        elseif (EVT_VIRTUAL_PREV and event == EVT_VIRTUAL_PREV) or (EVT_VIRTUAL_PREV_PAGE and event == EVT_VIRTUAL_PREV_PAGE) then
+            if totalPages > 1 then
+                currentPage = currentPage - 1
+                if currentPage < 1 then currentPage = totalPages end
+                lastPageSwitch = now
+            end
+        elseif (EVT_VIRTUAL_ENTER and event == EVT_VIRTUAL_ENTER) or (EVT_ENTER_BREAK and event == EVT_ENTER_BREAK) then
+            sortMode = (sortMode % 3) + 1
+            needScan = true
+        elseif (EVT_VIRTUAL_ENTER_LONG and event == EVT_VIRTUAL_ENTER_LONG) or (EVT_ENTER_LONG and event == EVT_ENTER_LONG) then
+            needScan = true
+        end
     end
 
-    -- 2. Tasten & Drehrad auswerten
-    if event == EVT_VIRTUAL_NEXT or event == EVT_VIRTUAL_NEXT_PAGE then
-        if totalPages > 1 then
-            currentPage = currentPage + 1
-            if currentPage > totalPages then currentPage = 1 end
-            lastPageSwitch = now
-        end
-    elseif event == EVT_VIRTUAL_PREV or event == EVT_VIRTUAL_PREV_PAGE then
-        if totalPages > 1 then
-            currentPage = currentPage - 1
-            if currentPage < 1 then currentPage = totalPages end
-            lastPageSwitch = now
-        end
-    elseif event == EVT_VIRTUAL_ENTER then
-        sortMode = (sortMode % 3) + 1
-        needScan = true
-    elseif event == EVT_VIRTUAL_ENTER_LONG then
-        needScan = true
-    end
-
-    -- 3. Touch-Steuerung (falls Touch-Display vorhanden, z. B. TX16S)
-    if touchState and event == EVT_TOUCH_TAP then
+    -- Touch-Steuerung
+    if touchState and EVT_TOUCH_TAP and event == EVT_TOUCH_TAP then
         if touchState.y and touchState.y <= 34 then
-            -- Tippen auf oberen Header -> Rescan
             needScan = true
         else
-            -- Tippen auf Inhaltsbereich -> Sortiermodus wechseln
             sortMode = (sortMode % 3) + 1
             needScan = true
         end
     end
 
-    -- 4. Scannen & Werte im 0.50s-Takt (50 Ticks) aktualisieren
+    -- Scannen & Werte im 0.50s-Takt (50 Ticks) aktualisieren
     if needScan then
         scanSensors()
         refreshValues()
@@ -340,7 +336,10 @@ local function run(event, touchState)
         lastRefreshTick = now
     end
 
-    -- 5. Zeichenflaeche aufbauen
+    if lcd.clear then
+        lcd.clear()
+    end
+
     local w = LCD_W or 480
     local h = LCD_H or 272
 
@@ -360,7 +359,7 @@ local function run(event, touchState)
     lcd.drawText(8, 6, "AllTeleSys", SMLSIZE + BOLD + CUSTOM_COLOR)
 
     lcd.setColor(CUSTOM_COLOR, COL_MUTED)
-    lcd.drawText(105, 7, SORT_LABELS[sortMode], SMLSIZE + CUSTOM_COLOR)
+    lcd.drawText(150, 7, SORT_LABELS[sortMode], SMLSIZE + CUSTOM_COLOR)
 
     local dt = getDateTime()
     if dt then
@@ -369,7 +368,7 @@ local function run(event, touchState)
         lcd.drawText(w - 8, 7, dateStr, SMLSIZE + RIGHT + CUSTOM_COLOR)
     end
 
-    -- Footer-Leiste mit Bedienhinweisen
+    -- Footer-Leiste
     local footer_h = 20
     local footer_y = h - footer_h
     lcd.setColor(CUSTOM_COLOR, COL_FOOTER)
@@ -392,7 +391,7 @@ local function run(event, touchState)
         return 0
     end
 
-    -- Spalten (auf TX16S 480px breit -> automatisch 2 oder 3 Spalten)
+    -- Spalten
     local cols = 1
     if usable_w >= 420 and count > 16 then
         cols = 3
@@ -404,7 +403,6 @@ local function run(event, touchState)
     local max_rows = math.max(1, math.floor(usable_h / row_h))
     local per_page = max_rows * cols
 
-    -- Auto-Paging alle 6 Sekunden (600 Ticks)
     totalPages = math.ceil(count / per_page)
     if totalPages > 1 then
         if (now - lastPageSwitch) > 600 then
@@ -445,7 +443,6 @@ local function run(event, touchState)
         display_counter = display_counter + 1
     end
 
-    -- Seitenanzeige rechts im Footer
     lcd.setColor(CUSTOM_COLOR, COL_GOLD)
     lcd.drawText(w - 8, footer_y + 3, string.format("%d Sens. | %d/%d", count, currentPage, totalPages), SMLSIZE + RIGHT + CUSTOM_COLOR)
 
