@@ -1,16 +1,21 @@
 -- /scripts/oXsConfig/main.lua
--- Saubere, absturzsichere Basis fuer FrSky Ethos (X20S)
+-- Universal oXs-Konfigurator fuer FrSky Ethos (S.Port mit Keep-Alive + 0x0F Gap-Fill & ELRS/CRSF)
 
 local OXS_ADDR   = 0xC8
 local RADIO_ADDR = 0xEA
 local APP_ID     = 0x4F
 
 local SUB = {
+  PING       = 0x00,
+  PONG       = 0x01,
   GET_VAL    = 0x05,
   VAL_REPLY  = 0x06,
   SET_VAL    = 0x07,
   EXEC_CMD   = 0x08,
-  STATUS_MSG = 0x09
+  STATUS_MSG = 0x09,
+  GET_PINS   = 0x0A,
+  PINS_REPLY = 0x0B,
+  GAP_REQ    = 0x0F
 }
 
 local langData   = {}
@@ -46,12 +51,26 @@ local ctx = {
   invalidate    = invalidateScreen
 }
 
-local crsfSensor  = nil
-local sportSensor = nil
-local statusField = nil
-local spTxQueue   = {}
-local lastSpTx    = 0
-local lastFbTime  = 0
+local crsfSensor     = nil
+local sportSensor    = nil
+local activeBus      = "sport"
+local statusField    = nil
+local spTxQueue      = {}
+local lastSpTx       = 0
+local spRetryCmd     = nil
+local spRetryTime    = 0
+local spRetryLeft    = 0
+local spExpectedLen  = 0
+local spNeededSlots  = 0
+local spRxSlots      = {}
+local spRxDeadline   = 0
+local spReqParamId   = 0
+local nextGapCheckAt = 0
+local nextKeepAlive  = 0
+local uiDirty        = false
+local lastFbTime     = 0
+local bootStage      = 0
+local bootTime       = 0
 
 function ctx.feedback(kind)
   local now = os.clock()
@@ -115,7 +134,37 @@ local function recordDirtyChange(subCmd, extraBytes)
   end
 end
 
-function ctx.sendSubCmd(subCmd, extraBytes)
+local function rawPushSport(subCmd, extraBytes)
+  local body = { subCmd }
+  if extraBytes then
+    for i = 1, #extraBytes do body[#body + 1] = extraBytes[i] end
+  end
+  local len = #body
+  local w0 = toSigned32((len * 256) + ((body[1] or 0) * 65536) + ((body[2] or 0) * 16777216))
+  spTxQueue[#spTxQueue + 1] = { 0x1B, 0x31, 0x52F0, w0, os.clock() }
+
+  local pos, idx = 3, 1
+  while pos <= len do
+    local c1, c2, c3 = body[pos] or 0, body[pos + 1] or 0, body[pos + 2] or 0
+    pos = pos + 3
+    spTxQueue[#spTxQueue + 1] = { 0x1B, 0x31, 0x52F0, toSigned32(idx + c1 * 256 + c2 * 65536 + c3 * 16777216), os.clock() }
+    idx = idx + 1
+  end
+  lastSpTx = 0
+end
+
+local function sendCommandInternal(subCmd, extraBytes, keepRxState)
+  if not keepRxState then
+    spExpectedLen  = 0
+    spNeededSlots  = 0
+    spRxSlots      = {}
+    spRxDeadline   = 0
+    nextGapCheckAt = 0
+    spReqParamId   = (subCmd == SUB.GET_VAL and extraBytes and extraBytes[1]) or 0
+  end
+  spRetryLeft = 0
+  spRetryCmd  = nil
+
   local payload = { OXS_ADDR, RADIO_ADDR, APP_ID, subCmd }
   if extraBytes then
     for i = 1, #extraBytes do payload[#payload + 1] = extraBytes[i] end
@@ -126,30 +175,21 @@ function ctx.sendSubCmd(subCmd, extraBytes)
     ctx.feedback("send")
   end
 
-  -- 1. CRSF / ELRS (bewiesene Test-2-Methode)
-  if crsfSensor and crsfSensor.pushFrame then
+  if activeBus == "crsf" and crsfSensor and crsfSensor.pushFrame then
     local ok, res = pcall(function() return crsfSensor:pushFrame(0x32, payload) end)
-    if ok and res then
-      return true
-    end
+    if ok and res then return true end
   end
 
-  -- 2. Fallback S.Port
-  if sportSensor and sportSensor.pushFrame then
-    local body = { subCmd }
-    if extraBytes then
-      for i = 1, #extraBytes do body[#body + 1] = extraBytes[i] end
+  if activeBus == "sport" and sportSensor and sportSensor.pushFrame then
+    if subCmd == SUB.GET_PINS or subCmd == SUB.GET_VAL or subCmd == SUB.EXEC_CMD or #spTxQueue > 5 then
+      spTxQueue = {}
     end
-    local len = #body
-    local w0 = toSigned32((len * 256) + ((body[1] or 0) * 65536) + ((body[2] or 0) * 16777216))
-    spTxQueue[#spTxQueue + 1] = { 0x0D, 0x31, 0x52F0, w0 }
+    rawPushSport(subCmd, extraBytes)
 
-    local pos, idx = 3, 1
-    while pos <= len do
-      local c1, c2, c3 = body[pos] or 0, body[pos + 1] or 0, body[pos + 2] or 0
-      pos = pos + 3
-      spTxQueue[#spTxQueue + 1] = { 0x0D, 0x31, 0x52F0, toSigned32(idx + c1 * 256 + c2 * 65536 + c3 * 16777216) }
-      idx = idx + 1
+    if subCmd == SUB.GET_VAL or subCmd == SUB.GET_PINS then
+      spRetryCmd  = { subCmd = subCmd, extra = extraBytes }
+      spRetryLeft = 2
+      spRetryTime = os.clock() + 1.5
     end
     return true
   end
@@ -158,8 +198,12 @@ function ctx.sendSubCmd(subCmd, extraBytes)
   return false
 end
 
+function ctx.sendSubCmd(subCmd, extraBytes)
+  return sendCommandInternal(subCmd, extraBytes, false)
+end
+
 --------------------------------------------------------------------------------
--- TAB 2: PARAMETER-EDITOR (Mit Klartext-Auswahllisten statt Rohzahlen!)
+-- TAB 2: PARAMETER-EDITOR (1:1 Auswahllisten wie Original scr_params.lua)
 --------------------------------------------------------------------------------
 local paramState = {
   catIdx   = 1,
@@ -167,122 +211,193 @@ local paramState = {
   selIdx   = 1,
   loaded   = false,
   id       = 1,
+  pType    = 0,
   val      = 0,
   minVal   = -2147483648,
   maxVal   = 2147483647,
-  scale    = 1
+  scale    = 1,
+  unit     = ""
 }
 
--- Baut die Klartext-Optionen fuer diskrete Parameter (aus lang_de.lua + Standard-Pins/Mux)
-local function getEnumOptionsForParam(pId)
-  local LP = langData.params or {}
-  local raw = nil
+local enumOptions = {
+  ["28"] = {
+    { v = 255, t = "255 = Pin deaktiviert" },
+    { v = 2,   t = "RP2040 GPIO 2 (SDA)" },
+    { v = 6,   t = "RP2040 GPIO 6 (SDA)" },
+    { v = 10,  t = "RP2040 GPIO 10 (SDA)" },
+    { v = 14,  t = "RP2040 GPIO 14 (SDA)" },
+    { v = 18,  t = "RP2040 GPIO 18 (SDA)" },
+    { v = 22,  t = "RP2040 GPIO 22 (SDA)" },
+    { v = 26,  t = "RP2040 GPIO 26 (SDA)" }
+  },
+  ["29"] = {
+    { v = 255, t = "255 = Pin deaktiviert" },
+    { v = 3,   t = "RP2040 GPIO 3 (SCL)" },
+    { v = 7,   t = "RP2040 GPIO 7 (SCL)" },
+    { v = 11,  t = "RP2040 GPIO 11 (SCL)" },
+    { v = 15,  t = "RP2040 GPIO 15 (SCL)" },
+    { v = 19,  t = "RP2040 GPIO 19 (SCL)" },
+    { v = 23,  t = "RP2040 GPIO 23 (SCL)" },
+    { v = 27,  t = "RP2040 GPIO 27 (SCL)" }
+  },
+  ["32"] = {
+    { v = 67,  t = "'C' = CRSF / ELRS" },
+    { v = 83,  t = "'S' = FrSky S.Port" },
+    { v = 70,  t = "'F' = FrSky F.Port" },
+    { v = 74,  t = "'J' = Jeti ExBus" },
+    { v = 72,  t = "'H' = Graupner HoTT" },
+    { v = 77,  t = "'M' = Multiplex MSB" },
+    { v = 73,  t = "'I' = FlySky IBus" },
+    { v = 88,  t = "'X' = Spektrum SRXL2" }
+  },
+  ["42"] = {
+    { v = 85, t = "'U' = UBLOX GPS" },
+    { v = 78, t = "'N' = NMEA GPS" },
+    { v = 67, t = "'C' = CADIS GPS" }
+  },
+  ["44"] = {
+    { v = 72, t = "'H' = Hold (Halten)" },
+    { v = 67, t = "'C' = Custom (Festwerte)" }
+  },
+  ["53"] = {
+    { v = 0, t = "0 = Normal (AUS)" },
+    { v = 1, t = "1 = Invertiert (EIN)" }
+  },
+  ["57"] = {
+    { v = 255, t = "255 = Kein ESC" },
+    { v = 72,  t = "'H' = Hobbywing" },
+    { v = 75,  t = "'K' = Kontronik" },
+    { v = 74,  t = "'J' = Jeti" },
+    { v = 67,  t = "'C' = Castle" },
+    { v = 66,  t = "'B' = BLHeli / KISS" }
+  },
+  ["93"] = {
+    { v = 1, t = "1 = Normal" },
+    { v = 2, t = "2 = Mittel" },
+    { v = 3, t = "3 = Stark" }
+  },
+  ["94"] = {
+    { v = 1, t = "1 = Faktor x2" },
+    { v = 2, t = "2 = Faktor x4" },
+    { v = 3, t = "3 = Faktor x8" },
+    { v = 4, t = "4 = Faktor x16" }
+  },
+  ["96"] = {
+    { v = 0,  t = "0 = AUS" },
+    { v = 1,  t = "1 = EIN" },
+    { v = 78, t = "'N' = NEIN (AUS)" },
+    { v = 89, t = "'Y' = JA (EIN)" }
+  },
+  ["115"] = {
+    { v = 0, t = "0 = Aus" },
+    { v = 1, t = "1 = LTM" },
+    { v = 2, t = "2 = LTM SIM" },
+    { v = 3, t = "3 = FRSKY" },
+    { v = 4, t = "4 = FRSKY SIM" }
+  },
+  ["120"] = {
+    { v = 0, t = "0 = Aus" },
+    { v = 1, t = "1 = Ein" }
+  },
+  ["148"] = {
+    { v = 0, t = "0 = Standard RP2040" },
+    { v = 1, t = "1 = Pimoroni Servo 2040" }
+  }
+}
 
-  -- 1. Pin-Belegungen (Standard GPIO 0..29 + 255 Deaktiviert)
-  if (pId >= 2 and pId <= 31) or (pId >= 99 and pId <= 102) or (pId >= 112 and pId <= 114)
-     or pId == 54 or pId == 56 or pId == 116 then
-    local opts = { { "255 = Pin deaktiviert", 255 } }
+local voltExtPinOpts = {
+  { v = 255, t = "255 = Pin deaktiviert" },
+  { v = 200, t = "200 = Mux Sensor 1 (Ch0)" },
+  { v = 201, t = "201 = Mux Sensor 2 (Ch1)" },
+  { v = 202, t = "202 = Mux Sensor 3 (Ch2)" },
+  { v = 203, t = "203 = Mux Sensor 4 (Ch3)" },
+  { v = 204, t = "204 = Mux Sensor 5 (Ch4)" },
+  { v = 205, t = "205 = Mux Sensor 6 (Ch5)" },
+  { v = 206, t = "206 = Mux Board-Volt (Ch6)" },
+  { v = 207, t = "207 = Mux Servo-Curr (Ch7)" },
+  { v = 26,  t = "26 = Direkt ADC0 (A0)" },
+  { v = 27,  t = "27 = Direkt ADC1 (A1)" },
+  { v = 28,  t = "28 = Direkt ADC2 (A2)" },
+  { v = 29,  t = "29 = Direkt ADC3 (GP29)" }
+}
+for id = 124, 131 do
+  enumOptions[tostring(id)] = voltExtPinOpts
+end
+
+local function isPinParam(id)
+  if (id >= 2 and id <= 31) or (id >= 99 and id <= 102) or (id >= 112 and id <= 114) or (id >= 124 and id <= 131) then
+    return true
+  end
+  return (id == 54 or id == 56 or id == 116)
+end
+
+local function isChannelParam(id)
+  return (id == 52 or (id >= 59 and id <= 62))
+end
+
+local function getEnumOptionsForParam(pId, pType)
+  local LP = langData.params or {}
+  local key = tostring(pId)
+  local langEnum = LP["enum_" .. key]
+  local raw = enumOptions[key]
+
+  if raw then
+    local choices = {}
+    for i = 1, #raw do
+      local v = raw[i].v
+      local lbl = (langEnum and langEnum[tostring(v)]) or raw[i].t
+      choices[#choices + 1] = { tostring(lbl), v }
+    end
+    return choices
+  end
+
+  if isPinParam(pId) then
+    local opts = { { LP.hint_pin_off or "255 = Pin deaktiviert", 255 } }
     for g = 0, 29 do
-      opts[#opts + 1] = { string.format("%d = GPIO %d", g, g), g }
+      opts[#opts + 1] = { string.format(LP.hint_pin_fmt or "RP2040 GPIO %d", g), g }
     end
     return opts
   end
 
-  -- 2. Erweiterte Volt 5..12 Pins (inkl. Mux 200..207 + ADC 26..29 + 255)
-  if pId >= 124 and pId <= 131 then
+  if isChannelParam(pId) then
+    local opts = { { LP.hint_ch_off or "255 = Kein Kanal", 255 } }
+    for ch = 1, 16 do
+      opts[#opts + 1] = { string.format(LP.hint_ch_fmt or "RC-Kanal %d", ch), ch }
+    end
+    return opts
+  end
+
+  if pType == 5 then
     return {
-      { "255 = Pin deaktiviert", 255 },
-      { "200 = Mux Ch0 (Zelle 1)", 200 },
-      { "201 = Mux Ch1 (Zelle 2)", 201 },
-      { "202 = Mux Ch2 (Zelle 3)", 202 },
-      { "203 = Mux Ch3 (Zelle 4)", 203 },
-      { "204 = Mux Ch4 (Zelle 5)", 204 },
-      { "205 = Mux Ch5 (Zelle 6)", 205 },
-      { "206 = Mux Ch6 (Board-V)", 206 },
-      { "207 = Mux Ch7 (Servo-Curr)", 207 },
-      { "26 = Direkt ADC0 (GPIO 26)", 26 },
-      { "27 = Direkt ADC1 (GPIO 27)", 27 },
-      { "28 = Direkt ADC2 (GPIO 28)", 28 },
-      { "29 = Direkt ADC3 (GPIO 29)", 29 }
+      { LP.hint_off or "0 = AUS", 0 },
+      { LP.hint_on  or "1 = EIN", 1 }
     }
-  end
-
-  -- 3. Klartext-Listen aus lang_de.lua (falls vorhanden) oder direkte Definitionen
-  if pId == 32 then
-    raw = LP.opt_proto or {
-      { 83, "'S' = FrSky S.Port" },
-      { 67, "'C' = CRSF / ELRS" },
-      { 74, "'J' = Jeti ExBus" },
-      { 72, "'H' = Graupner HoTT" },
-      { 77, "'M' = Multiplex MSB" },
-      { 73, "'I' = FlySky iBus" },
-      { 70, "'F' = Futaba S.Bus2" },
-      { 76, "'L' = Spektrum SRXL2" },
-      { 69, "'E' = ExpressLRS" }
-    }
-  elseif pId == 148 then
-    raw = LP.opt_board or {
-      { 0, "0 = Standard RP2040 / Pico" },
-      { 1, "1 = Pimoroni Servo 2040" },
-      { 2, "2 = Waveshare RP2040-Zero" }
-    }
-  elseif pId == 33 then
-    raw = LP.opt_gps or {
-      { 85, "'U' = Ublox GPS" },
-      { 67, "'C' = CADIS GPS" },
-      { 69, "'E' = EBYTE GPS" }
-    }
-  elseif pId == 47 then
-    raw = LP.opt_failsafe or {
-      { 72, "'H' = Hold (Halten)" },
-      { 67, "'C' = Custom (Feste Werte)" }
-    }
-  elseif pId == 52 then
-    raw = LP.opt_pwm_hz or {
-      { 50,  "50 Hz (Analog-Servos)" },
-      { 100, "100 Hz (Digital-Servos)" },
-      { 200, "200 Hz (Schnelle Digital)" },
-      { 333, "333 Hz (High-Speed)" }
-    }
-  elseif pId == 96 then
-    raw = LP.opt_autolevel or {
-      { 0,  "0 = Aus (Rate / Daempfung)" },
-      { 1,  "1 = Ein (Horizont / Autolevel)" },
-      { 78, "'N' = Aus (Normal)" },
-      { 89, "'Y' = Ein (Yes)" }
-    }
-  elseif pId == 97 or pId == 98 then
-    raw = (pId == 97) and LP.opt_orient_h or LP.opt_orient_v
-    if not raw then
-      raw = {
-        { 0, "0 = Standard (0 Grad)" },
-        { 1, "1 = +90 Grad" },
-        { 2, "2 = 180 Grad (Kopf)" },
-        { 3, "3 = -90 Grad / 270 Grad" },
-        { 4, "4 = Rechts gekippt" },
-        { 5, "5 = Links gekippt" }
-      }
-    end
-  end
-
-  if raw then
-    -- Umwandeln in Ethos ChoiceField-Format: { { "Text", wert }, ... }
-    local choices = {}
-    for _, item in ipairs(raw) do
-      choices[#choices + 1] = { tostring(item[2]), item[1] }
-    end
-    return choices
   end
 
   return nil
 end
 
+local function formatScaledVal(rawVal, scale, unit)
+  local s = ""
+  if scale and scale > 1 then
+    local dec = 0
+    local tmp = scale
+    while tmp > 1 do dec = dec + 1; tmp = math.floor(tmp / 10) end
+    s = string.format("%." .. dec .. "f", rawVal / scale)
+  else
+    s = tostring(rawVal)
+  end
+  if unit and unit ~= "" then s = s .. " " .. unit end
+  return s
+end
+
 local function filterParams()
   paramState.filtered = {}
+  local allName = (langData.params and langData.params.cat_all) or "Alle"
   local selCat = ctx.categories[paramState.catIdx]
   for i = 1, #ctx.params do
     local p = ctx.params[i]
-    if p.cat == selCat then
+    if selCat == allName or selCat == "Alle" or p.cat == selCat then
       paramState.filtered[#paramState.filtered + 1] = p
     end
   end
@@ -291,7 +406,7 @@ local function filterParams()
   if cur then
     paramState.id = cur.id
     paramState.loaded = false
-    ctx.sendSubCmd(0x05, { cur.id })
+    ctx.sendSubCmd(SUB.GET_VAL, { cur.id })
   end
 end
 
@@ -304,7 +419,13 @@ local function buildParamTab()
   local lineCat = form.addLine("Kategorie")
   form.addChoiceField(lineCat, nil, catChoices,
     function() return paramState.catIdx end,
-    function(v) paramState.catIdx = v; paramState.selIdx = 1; filterParams(); ctx.rebuild() end
+    function(v)
+      paramState.catIdx = v
+      paramState.selIdx = 1
+      filterParams()
+      ctx.addLog(string.format("Frage #%d ab...", paramState.id))
+      ctx.rebuild()
+    end
   )
 
   local pChoices = {}
@@ -322,24 +443,30 @@ local function buildParamTab()
       if item then
         paramState.id = item.id
         paramState.loaded = false
-        ctx.sendSubCmd(0x05, { item.id })
+        ctx.addLog(string.format("Frage #%d ab...", item.id))
+        ctx.sendSubCmd(SUB.GET_VAL, { item.id })
       end
       ctx.rebuild()
     end
   )
 
-  local lineInfo = form.addLine("Bereich / Ist")
+  local lineInfo = form.addLine("Aktuell / Info")
   if paramState.loaded then
-    form.addStaticText(lineInfo, nil, string.format("#%d = %d (Min:%d Max:%d Sc:%d)",
-      paramState.id, paramState.val, paramState.minVal, paramState.maxVal, paramState.scale))
+    local valTxt = formatScaledVal(paramState.val, paramState.scale, paramState.unit)
+    local isDisc = (enumOptions[tostring(paramState.id)] ~= nil) or (paramState.pType == 5) or isPinParam(paramState.id) or isChannelParam(paramState.id)
+    if isDisc then
+      form.addStaticText(lineInfo, nil, string.format("#%d = %s (Auswahl-Liste)", paramState.id, valTxt))
+    else
+      local minTxt = formatScaledVal(paramState.minVal, paramState.scale, "")
+      local maxTxt = formatScaledVal(paramState.maxVal, paramState.scale, "")
+      form.addStaticText(lineInfo, nil, string.format("#%d = %s [%s .. %s]", paramState.id, valTxt, minTxt, maxTxt))
+    end
   else
     form.addStaticText(lineInfo, nil, string.format("ID #%d (warte auf Antwort...)", paramState.id))
   end
 
-  -- Pruefen, ob fuer diesen Parameter eine Klartext-Auswahlliste existiert!
-  local enumOpts = getEnumOptionsForParam(paramState.id)
+  local enumOpts = getEnumOptionsForParam(paramState.id, paramState.pType)
   if enumOpts then
-    -- Falls der aktuelle Wert vom RP2040 noch nicht in der Liste steht, dynamisch ergaenzen
     local found = false
     for _, opt in ipairs(enumOpts) do
       if opt[2] == paramState.val then found = true; break end
@@ -348,7 +475,7 @@ local function buildParamTab()
       table.insert(enumOpts, 1, { string.format("%d = Aktueller Wert", paramState.val), paramState.val })
     end
 
-    local lineVal = form.addLine("Auswahl (Klartext)")
+    local lineVal = form.addLine("Auswahl")
     form.addChoiceField(lineVal, nil, enumOpts,
       function() return paramState.val end,
       function(v) paramState.val = v end
@@ -370,8 +497,9 @@ local function buildParamTab()
     if item then
       paramState.id = item.id
       paramState.loaded = false
-      ctx.addLog(string.format("Frage #%d ab...", item.id))
-      ctx.sendSubCmd(0x05, { item.id })
+      ctx.addLog(string.format("Frage #%d erneut ab...", item.id))
+      ctx.sendSubCmd(SUB.GET_VAL, { item.id })
+      ctx.rebuild()
     end
   end)
   form.addTextButton(lineAct, slots[2], "Senden", function()
@@ -383,12 +511,11 @@ local function buildParamTab()
       local b3 = v % 256; v = math.floor(v / 256)
       local b2 = v % 256; v = math.floor(v / 256)
       local b1 = v % 256
-      ctx.sendSubCmd(0x07, { item.id, b1, b2, b3, b4 })
+      ctx.sendSubCmd(SUB.SET_VAL, { item.id, b1, b2, b3, b4 })
       ctx.addLog(string.format("#%d = %d gesendet", item.id, paramState.val))
     end
   end)
 end
-
 
 --------------------------------------------------------------------------------
 -- TAB 7: BEFEHLE & SPEICHERN
@@ -401,12 +528,12 @@ local function buildCommandsTab()
   form.addTextButton(line1, s1[1], "Save Config (Flash)", function()
     confirmReset = false
     ctx.addLog("Sende: Save Config")
-    ctx.sendSubCmd(0x08, { 0x01 })
+    ctx.sendSubCmd(SUB.EXEC_CMD, { 0x01 })
   end)
   form.addTextButton(line1, s1[2], "Save & Reboot", function()
     confirmReset = false
     ctx.addLog("Sende: Save & Reboot")
-    ctx.sendSubCmd(0x08, { 0x02 })
+    ctx.sendSubCmd(SUB.EXEC_CMD, { 0x02 })
   end)
 
   local line2 = form.addLine("Verwerfen & Reset")
@@ -414,7 +541,7 @@ local function buildCommandsTab()
   form.addTextButton(line2, s2[1], "Drop & Reboot", function()
     confirmReset = false
     ctx.addLog("Sende: Drop & Reboot")
-    ctx.sendSubCmd(0x08, { 0x04 })
+    ctx.sendSubCmd(SUB.EXEC_CMD, { 0x04 })
   end)
   form.addTextButton(line2, s2[2], confirmReset and "WIRKLICH LOESCHEN?" or "Flash loeschen", function()
     if not confirmReset then
@@ -425,7 +552,7 @@ local function buildCommandsTab()
     else
       confirmReset = false
       ctx.addLog("Sende: Werkseinstellungen")
-      ctx.sendSubCmd(0x08, { 0x03 })
+      ctx.sendSubCmd(SUB.EXEC_CMD, { 0x03 })
     end
   end)
 
@@ -438,7 +565,7 @@ end
 --------------------------------------------------------------------------------
 local function buildHelpView()
   local helpMap = {
-    [1] = { "Pin-Manager:", "1. GPIO 0..29 im Raster waehlen (Touch/Drehrad).", "2. Oben Funktion waehlen & 'Senden' druecken." },
+    [1] = { "Pin-Manager:", "1. GPIO 0..29 im Raster waehlen (Touch/Drehrad).", "2. Funktion waehlen & 'Senden' druecken." },
     [2] = { "Parameter-Editor:", "1. Kategorie & Parameter waehlen.", "2. Wert anpassen & 'Senden' druecken." },
     [3] = { "Volt & Strom:", "1-Punkt: Soll setzen -> 'P2 -> Abgleich'.", "2-Punkt: Erst 'P1: Tief/Null', dann Last -> 'P2'." },
     [4] = { "Gyro-Kalibrierung:", "1. Horiz, Vert & Gyro0 druecken.", "2. 6 Lagen messen -> 'Abschliessen'." },
@@ -472,7 +599,19 @@ function ctx.rebuild()
       ctx.currentTab = v
       ctx.showHelp = false
       confirmReset = false
-      if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, v) end
+      if v == 1 then
+        ctx.addLog("Lese Pin-Belegung...")
+        if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, 1) end
+      elseif v == 2 then
+        paramState.loaded = false
+        filterParams()
+        ctx.addLog(string.format("Frage #%d ab...", paramState.id))
+      elseif v == 3 or v == 5 then
+        ctx.addLog("Lese Werte vom RP2040...")
+        if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, v) end
+      elseif v == 7 then
+        ctx.addLog("Befehle & Flash bereit.")
+      end
       ctx.rebuild()
       invalidateScreen()
     end
@@ -490,7 +629,6 @@ function ctx.rebuild()
   local logLine = form.addLine(leftLabel)
   statusField = form.addStaticText(logLine, nil, ctx.logs[1] or "")
 
-
   if ctx.showHelp then
     buildHelpView()
     return
@@ -506,7 +644,7 @@ function ctx.rebuild()
 end
 
 --------------------------------------------------------------------------------
--- TELEMETRIE EMPFANG (CRSF / ELRS)
+-- TELEMETRIE EMPFANG (CRSF / ELRS & FRSKY S.PORT MIT 0x0F GAP-FILL)
 --------------------------------------------------------------------------------
 local function readZString(buf, startIdx)
   local chars = {}
@@ -525,6 +663,10 @@ local function readInt32(buf, pos)
 end
 
 local function onIncomingMessage(subCmd, data)
+  if subCmd == SUB.VAL_REPLY or subCmd == SUB.PINS_REPLY or subCmd == SUB.STATUS_MSG then
+    spRetryLeft = 0
+  end
+
   if subCmd == SUB.STATUS_MSG and #data >= 6 then
     local statusCode = data[5]
     local msgText = readZString(data, 6)
@@ -536,31 +678,40 @@ local function onIncomingMessage(subCmd, data)
         ctx.dirtyList = {}
       end
     end
+    uiDirty = true
   elseif subCmd == SUB.VAL_REPLY and #data >= 10 then
     local pId = data[5]
+    local pType = data[6] or 0
     local val = readInt32(data, 7)
     ctx.addLog(string.format("RP2040: #%d = %d", pId, val))
     if pId == paramState.id then
-      paramState.val = val
+      paramState.pType = pType
+      paramState.val   = val
       if #data >= 20 then
         paramState.minVal = readInt32(data, 11)
         paramState.maxVal = readInt32(data, 15)
         paramState.scale  = (data[19] * 256) + data[20]
         if paramState.scale == 0 then paramState.scale = 1 end
       end
+      if #data >= 21 then
+        paramState.unit = readZString(data, 21)
+      else
+        paramState.unit = ""
+      end
       paramState.loaded = true
-      if ctx.currentTab == 2 then ctx.rebuild() end
+      uiDirty = true
     end
   end
 
   if screensMod and screensMod.onMessage then
     screensMod.onMessage(ctx, subCmd, data)
+    uiDirty = true
   end
 end
 
 local function pollCrsf()
   if not crsfSensor then return end
-  for _ = 1, 4 do
+  for _ = 1, 8 do
     local cmd, data = crsfSensor:popFrame()
     if not cmd then break end
     if cmd == 0x32 and type(data) == "table" and #data >= 5 then
@@ -575,15 +726,117 @@ local function pollCrsf()
   end
 end
 
+local function pollSport()
+  if not sportSensor then return end
+  for _ = 1, 32 do
+    local frame = sportSensor:popFrame()
+    if not frame then break end
+
+    local dId, val = frame:appId(), frame:value()
+    if dId < 0 then dId = dId + 65536 end
+    if val < 0 then val = val + 4294967296 end
+
+    if dId == 0x52F0 then
+      local rawB0 = val % 256
+      local b0    = rawB0 % 128
+      local b1    = math.floor(val / 256) % 256
+      local b2    = math.floor(val / 65536) % 256
+      local b3    = math.floor(val / 16777216) % 256
+
+      if b0 == 0x00 and b2 == SUB.PONG and b3 == 0xAA then
+        -- Keep-Alive PONG still ignorieren
+      elseif b0 == 0x00 then
+        if b2 == SUB.VAL_REPLY and spReqParamId > 0 and b3 ~= spReqParamId then
+          spExpectedLen  = 0
+          spNeededSlots  = 0
+          spRxSlots      = {}
+          nextGapCheckAt = 0
+        else
+          spRetryLeft = 0
+          if spExpectedLen > 0 and spExpectedLen ~= b1 then
+            spRxSlots = {}
+          end
+          spExpectedLen  = b1
+          spNeededSlots  = (spExpectedLen <= 2) and 1 or (1 + math.ceil((spExpectedLen - 2) / 3))
+          spRxDeadline   = os.clock() + 4.5
+          nextGapCheckAt = os.clock() + 0.90
+          spRxSlots[0]   = { b2, b3 }
+        end
+      elseif spExpectedLen > 0 and b0 >= 1 and b0 < spNeededSlots then
+        spRxSlots[b0] = { b1, b2, b3 }
+        if b0 == (spNeededSlots - 1) then
+          nextGapCheckAt = os.clock() + 0.12
+        end
+      end
+
+      if spExpectedLen > 0 and spNeededSlots > 0 then
+        local mask = ""
+        local complete = true
+        for s = 0, spNeededSlots - 1 do
+          if spRxSlots[s] then
+            mask = mask .. tostring(s)
+          else
+            mask = mask .. "."
+            complete = false
+          end
+        end
+
+        ctx.addLog(string.format("RX [0x%02X]: %s", b2, mask))
+
+        if complete then
+          spRetryLeft    = 0
+          spRxDeadline   = 0
+          nextGapCheckAt = 0
+          local body = {}
+          for s = 0, spNeededSlots - 1 do
+            local chunk = spRxSlots[s] or {}
+            for j = 1, #chunk do
+              if #body < spExpectedLen then body[#body + 1] = chunk[j] end
+            end
+          end
+          spExpectedLen = 0
+          spNeededSlots = 0
+          spRxSlots     = {}
+
+          if body[1] == SUB.PINS_REPLY then bootStage = 2 end
+          local fakeData = { RADIO_ADDR, OXS_ADDR, APP_ID }
+          for i = 1, #body do fakeData[3 + i] = body[i] end
+          onIncomingMessage(body[1] or 0, fakeData)
+        end
+      end
+    end
+  end
+end
+
 --------------------------------------------------------------------------------
 -- LIFECYCLE
 --------------------------------------------------------------------------------
-local bootStage = 0
+local function detectActiveLink()
+  if model and model.getModule then
+    local mod1 = model.getModule(1)
+    if mod1 and mod1.enable and mod1:enable() then return "crsf" end
+    local mod0 = model.getModule(0)
+    if mod0 and mod0.enable and mod0:enable() then return "sport" end
+  end
+  if system and system.getSource and (system.getSource("1RSS") or system.getSource("RQly")) then
+    return "crsf"
+  end
+  return "sport"
+end
 
 local function create()
   bootStage      = 0
+  bootTime       = os.clock() + 0.9
   statusField    = nil
   spTxQueue      = {}
+  spExpectedLen  = 0
+  spNeededSlots  = 0
+  spRxSlots      = {}
+  spRxDeadline   = 0
+  spReqParamId   = 0
+  nextGapCheckAt = 0
+  nextKeepAlive  = os.clock() + 0.1
+  uiDirty        = false
   ctx.currentTab = 1
   ctx.showHelp   = false
   confirmReset   = false
@@ -596,7 +849,6 @@ local function create()
   ctx.lang       = langData
   ctx.params     = paramsDef
   ctx.categories = {}
-  ctx.logs       = { "oXsConfig bereit." }
 
   local seen = {}
   for i = 1, #ctx.params do
@@ -608,8 +860,16 @@ local function create()
   end
   if #ctx.categories == 0 then ctx.categories = { "System" } end
 
-  crsfSensor  = (crsf and crsf.getSensor) and crsf.getSensor() or nil
-  sportSensor = (not crsfSensor and sport and sport.getSensor) and (sport.getSensor({ appId = 0x52F0 }) or sport.getSensor()) or nil
+  activeBus = detectActiveLink()
+  if activeBus == "crsf" then
+    crsfSensor  = (crsf and crsf.getSensor) and crsf.getSensor() or nil
+    sportSensor = nil
+    ctx.logs    = { "ELRS/CRSF aktiv: Lade Pins..." }
+  else
+    sportSensor = (sport and sport.getSensor) and sport.getSensor() or nil
+    crsfSensor  = nil
+    ctx.logs    = { "S.Port aktiv: Oeffne Kanal..." }
+  end
 
   ctx.rebuild()
   return {}
@@ -621,21 +881,95 @@ local function close(widget)
   collectgarbage("collect")
 end
 
+local lastParamAutoReq = 0
+
 local function wakeup(widget)
-  if bootStage == 0 then
+  if sportSensor then pollSport() end
+  if crsfSensor then pollCrsf() end
+
+  if bootStage == 0 and os.clock() >= bootTime then
     bootStage = 1
-    ctx.rebuild()
-    if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, 1) end
+    if screensMod and screensMod.onTabEnter then
+      screensMod.onTabEnter(ctx, 1)
+    end
   end
 
-  if crsfSensor then
-    pollCrsf()
+  -- Automatische Nachfrage im Param-Tab (wie im Original), falls ein Wechsel-Klick verschluckt wurde
+  if ctx.currentTab == 2 and not ctx.showHelp and not paramState.loaded and paramState.id > 0 then
+    if spExpectedLen == 0 and #spTxQueue == 0 and (os.clock() - lastParamAutoReq) > 1.3 then
+      lastParamAutoReq = os.clock()
+      ctx.sendSubCmd(SUB.GET_VAL, { paramState.id })
+    end
+  else
+    lastParamAutoReq = os.clock()
+  end
+
+  if activeBus == "sport" and sportSensor then
+    if spExpectedLen == 0 and #spTxQueue == 0 and os.clock() >= nextKeepAlive then
+      nextKeepAlive = os.clock() + 0.80
+      rawPushSport(SUB.PING, { 0x55 })
+    end
+  end
+
+  if spExpectedLen > 0 and spNeededSlots > 0 and nextGapCheckAt > 0 and os.clock() >= nextGapCheckAt then
+    for s = 0, spNeededSlots - 1 do
+      if not spRxSlots[s] then
+        nextGapCheckAt = os.clock() + 0.90
+        spRxDeadline   = os.clock() + 3.5
+        sendCommandInternal(SUB.GAP_REQ, { s }, true)
+        break
+      end
+    end
+  end
+
+  if spExpectedLen > 0 and spRxDeadline > 0 and os.clock() > spRxDeadline then
+    spExpectedLen  = 0
+    spNeededSlots  = 0
+    spRxSlots      = {}
+    spRxDeadline   = 0
+    nextGapCheckAt = 0
+  end
+
+  if uiDirty and spExpectedLen == 0 then
+    uiDirty = false
+    ctx.rebuild()
+    invalidateScreen()
+  end
+
+  if #spTxQueue > 0 and sportSensor then
+    local item = spTxQueue[1]
+    if item[5] and (os.clock() - item[5]) > 3.0 then
+      table.remove(spTxQueue, 1)
+    elseif (os.clock() - lastSpTx) >= 0.05 then
+      local ok, res = pcall(function()
+        return sportSensor:pushFrame({
+          physId = item[1],
+          primId = item[2],
+          appId  = item[3],
+          value  = item[4]
+        })
+      end)
+      if ok and res then
+        table.remove(spTxQueue, 1)
+        lastSpTx = os.clock()
+      end
+    end
+  elseif #spTxQueue == 0 and spRetryLeft > 0 and spRetryCmd and os.clock() >= spRetryTime then
+    spRetryLeft = spRetryLeft - 1
+    spRetryTime = os.clock() + 1.4
+    local body = { spRetryCmd.subCmd }
+    if spRetryCmd.extra then
+      for i = 1, #spRetryCmd.extra do body[#body + 1] = spRetryCmd.extra[i] end
+    end
+    local w0 = toSigned32((#body * 256) + ((body[1] or 0) * 65536) + ((body[2] or 0) * 16777216))
+    spTxQueue[#spTxQueue + 1] = { 0x1B, 0x31, 0x52F0, w0, os.clock() }
   end
 
   if ctx.currentTab == 6 and not ctx.showHelp and screensMod and screensMod.wakeupMix then
     screensMod.wakeupMix(ctx)
   end
 end
+
 
 local function paint(widget)
   if screensMod and screensMod.paint then

@@ -205,7 +205,6 @@ local function buildPinsTab(ctx)
   initPinParams(ctx)
   local g = pinState.selGpio
 
-  -- Zeile 2 rechts: ohne doppeltes "GPIO XX:", passt jetzt komplett ins Fenster!
   local assigned = pinState.gpioMap[g] or {}
   if #assigned > 1 then
     ctx.setStatusText(string.format("KONFLIKT! (#%d & #%d)", assigned[1].id, assigned[2].id))
@@ -225,7 +224,6 @@ local function buildPinsTab(ctx)
     end
   end
 
-  -- Zeile 3: Kurzes Label "Wahl", damit das Auswahlfeld mehr Breite hat
   local lPin = form.addLine("Wahl")
   local slots = form.getFieldSlots(lPin, { 0, 125, 95 })
 
@@ -267,7 +265,11 @@ local function buildPinsTab(ctx)
   end)
 
   form.addTextButton(lPin, slots[3], "Lesen", function()
+    ctx.rxHistory     = {}
+    ctx.readStartTime = os.clock()
+    ctx.readNextSec   = 1
     ctx.addLog("Lese alle 30 GPIOs...")
+    ctx.invalidate()
     ctx.sendSubCmd(0x0A, { 0 })
   end)
 end
@@ -283,13 +285,14 @@ end
 
 local function paintPinsGrid(ctx)
   initPinParams(ctx)
-  if not pinCache.ready then
-    refreshPinDrawCache()
-  end
-
   local startX, startY, colW, rowH = getGridGeometry()
-  local C = pinCache.colors
-  local yOff = math.floor((rowH - 22) / 2)
+  local colGreen  = lcd.RGB(0, 125, 50)
+  local colBlue   = lcd.RGB(0, 95, 175)
+  local colRed    = lcd.RGB(210, 40, 40)
+  local colYellow = lcd.RGB(250, 210, 20)
+  local colWhite  = lcd.RGB(255, 255, 255)
+  local colDark   = lcd.RGB(42, 46, 55)
+  local yOff      = math.floor((rowH - 22) / 2)
 
   lcd.font(FONT_STD)
 
@@ -299,33 +302,68 @@ local function paintPinsGrid(ctx)
     local bx = startX + colIdx * (colW + 8)
     local by = startY + rowIdx * rowH
 
-    lcd.color(pinCache.bg[g])
+    local assigned = pinState.gpioMap[g] or {}
+    local bg = colGreen
+    local txt = string.format("%02d: frei", g)
+
+    if #assigned > 1 then
+      local sName = string.gsub(assigned[1].name, "^Pin ", "")
+      bg = colRed
+      txt = string.format("%02d:!%dx %s", g, #assigned, sName)
+    elseif #assigned == 1 then
+      local sName = string.gsub(assigned[1].name, "^Pin ", "")
+      bg = colBlue
+      txt = string.format("%02d: %s", g, sName)
+    end
+
+    lcd.color(bg)
     lcd.drawFilledRectangle(bx, by, colW, rowH - 3)
 
     if g == pinState.selGpio then
-      lcd.color(C.yellow)
+      lcd.color(colYellow)
       lcd.drawRectangle(bx, by, colW, rowH - 3)
       lcd.drawRectangle(bx + 1, by + 1, colW - 2, rowH - 5)
     end
 
-    lcd.color(C.white)
-    lcd.drawText(bx + 6, by + yOff, pinCache.txt[g], LEFT)
+    lcd.color(colWhite)
+    lcd.drawText(bx + 6, by + yOff, txt, LEFT)
   end
 
   local infoX = startX + 3 * (colW + 8)
   local infoY = startY + 6 * rowH
   local infoH = (rowH * 2) - 3
 
-  lcd.color(pinCache.infoBg)
+  local g = pinState.selGpio
+  local assigned = pinState.gpioMap[g] or {}
+  local boxBg = colDark
+  local line1 = string.format("Auswahl: GPIO %02d", g)
+  local line2 = "Status: FREI"
+
+  if #assigned > 1 then
+    boxBg = colRed
+    line2 = string.format("KONFLIKT (%dx)", #assigned)
+  elseif #assigned == 1 then
+    boxBg = colBlue
+    line2 = string.gsub(assigned[1].name, "^Pin ", "")
+  elseif pinState.selFuncId > 0 then
+    for i = 1, #pinState.pinParams do
+      if pinState.pinParams[i].id == pinState.selFuncId then
+        line2 = "Neu: " .. string.gsub(pinState.pinParams[i].name, "^Pin ", "")
+        break
+      end
+    end
+  end
+
+  lcd.color(boxBg)
   lcd.drawFilledRectangle(infoX, infoY, colW, infoH)
-  lcd.color(C.yellow)
+  lcd.color(colYellow)
   lcd.drawRectangle(infoX, infoY, colW, infoH)
 
   lcd.font(FONT_S)
-  lcd.color(C.yellow)
-  lcd.drawText(infoX + 6, infoY + 4, pinCache.infoL1, LEFT)
-  lcd.color(C.white)
-  lcd.drawText(infoX + 6, infoY + math.floor(infoH / 2) + 2, pinCache.infoL2, LEFT)
+  lcd.color(colYellow)
+  lcd.drawText(infoX + 6, infoY + 4, line1, LEFT)
+  lcd.color(colWhite)
+  lcd.drawText(infoX + 6, infoY + math.floor(infoH / 2) + 2, line2, LEFT)
 end
 
 local function handlePinsTouch(ctx, x, y)
@@ -833,33 +871,53 @@ function M.event(ctx, category, value, x, y)
 end
 
 function M.onMessage(ctx, subCmd, data)
-  if subCmd == 0x0B and #data >= 31 and pinState.pinParams then
+  if subCmd == 0x0B and #data >= 30 then
+    initPinParams(ctx)
     for i = 1, #pinState.pinParams do pinState.pinParams[i].gpio = 255 end
     local bitBuf, bitCnt, inIdx = 0, 0, 5
     for g = 0, 29 do
-      while bitCnt < 7 do bitBuf = bitBuf + ((data[inIdx] or 0) * (2 ^ bitCnt)); bitCnt = bitCnt + 8; inIdx = inIdx + 1 end
-      local ownerId = bitBuf % 128; bitBuf = math.floor(bitBuf / 128); bitCnt = bitCnt - 7
+      while bitCnt < 7 do
+        bitBuf = bitBuf + ((data[inIdx] or 0) * (2 ^ bitCnt))
+        bitCnt = bitCnt + 8
+        inIdx  = inIdx + 1
+      end
+      local ownerId = bitBuf % 128
+      bitBuf = math.floor(bitBuf / 128)
+      bitCnt = bitCnt - 7
       if ownerId > 0 then
-        for i = 1, #pinState.pinParams do if pinState.pinParams[i].id == ownerId then pinState.pinParams[i].gpio = g; break end end
+        local found = false
+        for i = 1, #pinState.pinParams do
+          if pinState.pinParams[i].id == ownerId then
+            pinState.pinParams[i].gpio = g
+            found = true
+            break
+          end
+        end
+        if not found then
+          local pName = "Sys #" .. tostring(ownerId)
+          for i = 1, #ctx.params do
+            if ctx.params[i].id == ownerId then pName = ctx.params[i].name; break end
+          end
+          pinState.pinParams[#pinState.pinParams + 1] = { id = ownerId, name = pName, gpio = g }
+        end
       end
     end
     rebuildGpioMap()
+    syncFuncToGpio()
     ctx.addLog("Pin-Belegung geladen (30 GPIOs)")
-    ctx.invalidate()
   elseif subCmd == 0x06 and #data >= 10 then
     local pId, val = data[5], readInt32(data, 7)
-    if pId == voltScaleIds[voltState.slotIdx] then voltState.scale = val; if ctx.currentTab == 3 then ctx.rebuild() end
-    elseif pId == voltOffsetIds[voltState.slotIdx] then voltState.offset = val; if ctx.currentTab == 3 then ctx.rebuild() end
-    elseif pId == 90 then stabiState.gainAil = val; if ctx.currentTab == 5 then ctx.rebuild() end
-    elseif pId == 91 then stabiState.gainEle = val; if ctx.currentTab == 5 then ctx.rebuild() end
-    elseif pId == 92 then stabiState.gainRud = val; if ctx.currentTab == 5 then ctx.rebuild() end
-    elseif pId == 96 then stabiState.autolevel = (val == 1 or val == 89); if ctx.currentTab == 5 then ctx.rebuild() end
-    elseif pId == 59 then stabiState.ctrlCh = val; if ctx.currentTab == 5 then ctx.rebuild() end end
+    if pId == voltScaleIds[voltState.slotIdx] then voltState.scale = val
+    elseif pId == voltOffsetIds[voltState.slotIdx] then voltState.offset = val
+    elseif pId == 90 then stabiState.gainAil = val
+    elseif pId == 91 then stabiState.gainEle = val
+    elseif pId == 92 then stabiState.gainRud = val
+    elseif pId == 96 then stabiState.autolevel = (val == 1 or val == 89)
+    elseif pId == 59 then stabiState.ctrlCh = val end
   elseif subCmd == 0x09 and #data >= 5 and data[5] == 0 and gyroState.pending >= 1 and gyroState.pending <= 6 then
     gyroState.measured[gyroState.pending] = true
     if gyroState.pending < 6 then gyroState.poseIdx = gyroState.pending + 1 end
     gyroState.pending = 0
-    if ctx.currentTab == 4 then ctx.rebuild(); ctx.invalidate() end
   end
 end
 
