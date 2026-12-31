@@ -554,9 +554,10 @@ local function loadToolIcon()
 end
 
 local function init()
+  local icon = lcd.loadMask("/bitmaps/system/mask_lua.png")    
     system.registerSystemTool({
         name = "AllTeleSys",
-        icon = loadToolIcon(),
+        icon = icon,
         create = create,
         wakeup = wakeup,
         paint = paint,
