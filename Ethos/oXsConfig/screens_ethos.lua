@@ -205,14 +205,17 @@ local function buildPinsTab(ctx)
   initPinParams(ctx)
   local g = pinState.selGpio
 
-  local assigned = pinState.gpioMap[g] or {}
-  if #assigned > 1 then
-    ctx.setStatusText(string.format("KONFLIKT! (#%d & #%d)", assigned[1].id, assigned[2].id))
-  elseif #assigned == 1 then
-    local sName = string.gsub(assigned[1].name, "^Pin ", "")
-    ctx.setStatusText(string.format("#%d %s (%s)", assigned[1].id, sName, getGpioHwHint(g)))
-  else
-    ctx.setStatusText(string.format("FREI (%s)", getGpioHwHint(g)))
+  -- Statuszeile nur ueberschreiben, wenn gerade kein Sendevorgang / keine OK-Meldung angezeigt wird!
+  if not pinState.keepStatusUntil or os.clock() > pinState.keepStatusUntil then
+    local assigned = pinState.gpioMap[g] or {}
+    if #assigned > 1 then
+      ctx.setStatusText(string.format("KONFLIKT! (#%d & #%d)", assigned[1].id, assigned[2].id))
+    elseif #assigned == 1 then
+      local sName = string.gsub(assigned[1].name, "^Pin ", "")
+      ctx.setStatusText(string.format("#%d %s (%s)", assigned[1].id, sName, getGpioHwHint(g)))
+    else
+      ctx.setStatusText(string.format("FREI (%s)", getGpioHwHint(g)))
+    end
   end
 
   local funcChoices = { { "Frei (deaktivieren)", 0 } }
@@ -238,13 +241,20 @@ local function buildPinsTab(ctx)
 
   form.addTextButton(lPin, slots[2], "Senden", function()
     local b1, b2, b3, b4 = writeInt32(255)
+    local didSend = false
     if pinState.selFuncId == 0 then
       local curAssigned = pinState.gpioMap[pinState.selGpio] or {}
       for i = 1, #curAssigned do
         curAssigned[i].gpio = 255
         ctx.sendSubCmd(0x07, { curAssigned[i].id, b1, b2, b3, b4 })
+        didSend = true
       end
-      ctx.addLog(string.format("GPIO %d freigegeben", pinState.selGpio))
+      if didSend then
+        pinState.keepStatusUntil = os.clock() + 3.0
+        ctx.addLog(string.format("GPIO %d freigegeben", pinState.selGpio))
+      else
+        ctx.addLog(string.format("GPIO %d ist bereits frei.", pinState.selGpio))
+      end
     else
       if not isFuncAllowedOnGpio(pinState.selFuncId, pinState.selGpio) then
         ctx.addLog(string.format("ERR: #%d nicht auf GPIO %d erlaubt!", pinState.selFuncId, pinState.selGpio))
@@ -258,21 +268,27 @@ local function buildPinsTab(ctx)
           pinState.pinParams[i].gpio = pinState.selGpio
         end
       end
+      pinState.keepStatusUntil = os.clock() + 3.0
       ctx.addLog(string.format("#%d -> GPIO %d gesendet", pinState.selFuncId, pinState.selGpio))
+      didSend = true
     end
     rebuildGpioMap()
-    updatePinSelectionOnly(ctx, pinState.selGpio)
+    refreshPinDrawCache()
+    ctx.invalidate()
   end)
 
   form.addTextButton(lPin, slots[3], "Lesen", function()
+    pinState.keepStatusUntil = os.clock() + 3.0
     ctx.rxHistory     = {}
     ctx.readStartTime = os.clock()
     ctx.readNextSec   = 1
     ctx.addLog("Lese alle 30 GPIOs...")
+    ctx.rebuild()
     ctx.invalidate()
     ctx.sendSubCmd(0x0A, { 0 })
   end)
 end
+
 
 local function getGridGeometry()
   local w, h = lcd.getWindowSize()

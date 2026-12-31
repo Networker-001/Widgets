@@ -181,13 +181,37 @@ local function sendCommandInternal(subCmd, extraBytes, keepRxState)
   end
 
   if activeBus == "sport" and sportSensor and sportSensor.pushFrame then
-    if subCmd == SUB.GET_PINS or subCmd == SUB.GET_VAL or subCmd == SUB.EXEC_CMD or #spTxQueue > 5 then
+    local txSub   = subCmd
+    local txExtra = extraBytes
+    if subCmd == SUB.SET_VAL and extraBytes and #extraBytes >= 5 then
+      local val = ((extraBytes[2] * 256 + extraBytes[3]) * 256 + extraBytes[4]) * 256 + extraBytes[5]
+      if val >= 0 and val <= 29 then
+        txSub   = 0x40 + val
+        txExtra = { extraBytes[1] }
+      elseif val == 255 then
+        txSub   = 0x5F
+        txExtra = { extraBytes[1] }
+      end
+    end
+
+    -- Laufenden Keep-Alive-Ping sofort aus der Queue raeumen, damit Senden ohne Verzoegerung rausgeht!
+    if txSub == SUB.GET_PINS or txSub == SUB.GET_VAL or txSub == SUB.EXEC_CMD or subCmd == SUB.SET_VAL then
       spTxQueue = {}
     end
-    rawPushSport(subCmd, extraBytes)
+    rawPushSport(txSub, txExtra)
 
-    if subCmd == SUB.GET_VAL or subCmd == SUB.GET_PINS then
-      spRetryCmd  = { subCmd = subCmd, extra = extraBytes }
+    if subCmd == SUB.SET_VAL then
+      nextKeepAlive = os.clock() + 1.8
+      spRetryCmd    = { subCmd = txSub, extra = txExtra }
+      spRetryLeft   = 2
+      spRetryTime   = os.clock() + 0.9
+    elseif subCmd == SUB.EXEC_CMD then
+      nextKeepAlive = os.clock() + 3.5
+      spRetryCmd    = { subCmd = txSub, extra = txExtra }
+      spRetryLeft   = 3
+      spRetryTime   = os.clock() + 0.65
+    elseif subCmd == SUB.GET_VAL or subCmd == SUB.GET_PINS then
+      spRetryCmd  = { subCmd = txSub, extra = txExtra }
       spRetryLeft = 2
       spRetryTime = os.clock() + 1.5
     end
@@ -423,8 +447,10 @@ local function buildParamTab()
       paramState.catIdx = v
       paramState.selIdx = 1
       filterParams()
+      nextKeepAlive = os.clock() + 0.60
       ctx.addLog(string.format("Frage #%d ab...", paramState.id))
       ctx.rebuild()
+      ctx.sendSubCmd(SUB.GET_VAL, { paramState.id })
     end
   )
 
@@ -443,10 +469,11 @@ local function buildParamTab()
       if item then
         paramState.id = item.id
         paramState.loaded = false
+        nextKeepAlive = os.clock() + 0.60
         ctx.addLog(string.format("Frage #%d ab...", item.id))
+        ctx.rebuild()
         ctx.sendSubCmd(SUB.GET_VAL, { item.id })
       end
-      ctx.rebuild()
     end
   )
 
@@ -497,9 +524,10 @@ local function buildParamTab()
     if item then
       paramState.id = item.id
       paramState.loaded = false
+      nextKeepAlive = os.clock() + 0.60
       ctx.addLog(string.format("Frage #%d erneut ab...", item.id))
-      ctx.sendSubCmd(SUB.GET_VAL, { item.id })
       ctx.rebuild()
+      ctx.sendSubCmd(SUB.GET_VAL, { item.id })
     end
   end)
   form.addTextButton(lineAct, slots[2], "Senden", function()
@@ -517,110 +545,250 @@ local function buildParamTab()
   end)
 end
 
+
 --------------------------------------------------------------------------------
 -- TAB 7: BEFEHLE & SPEICHERN
 --------------------------------------------------------------------------------
 local confirmReset = false
 
+local function getParamNameById(pId)
+  for i = 1, #ctx.params do
+    if ctx.params[i].id == pId then
+      return ctx.params[i].name
+    end
+  end
+  return nil
+end
+
+local function clearButtonFocus()
+  if statusField and statusField.focus then
+    pcall(function() statusField:focus() end)
+  end
+end
+
+local rebootResetAt = 0
+
 local function buildCommandsTab()
-  local line1 = form.addLine("Flash & Neustart")
+  -- Zeile 1: Save & Reboot und Drop & Reboot nebeneinander
+  local line1 = form.addLine("Aktion")
   local s1 = form.getFieldSlots(line1, { 0, 0 })
-  form.addTextButton(line1, s1[1], "Save Config (Flash)", function()
-    confirmReset = false
-    ctx.addLog("Sende: Save Config")
-    ctx.sendSubCmd(SUB.EXEC_CMD, { 0x01 })
-  end)
-  form.addTextButton(line1, s1[2], "Save & Reboot", function()
-    confirmReset = false
+  form.addTextButton(line1, s1[1], "Save & Reboot", function()
+    confirmReset  = false
+    rebootResetAt = os.clock() + 1.6
     ctx.addLog("Sende: Save & Reboot")
     ctx.sendSubCmd(SUB.EXEC_CMD, { 0x02 })
+    invalidateScreen()
   end)
-
-  local line2 = form.addLine("Verwerfen & Reset")
-  local s2 = form.getFieldSlots(line2, { 0, 0 })
-  form.addTextButton(line2, s2[1], "Drop & Reboot", function()
-    confirmReset = false
+  form.addTextButton(line1, s1[2], "Drop & Reboot", function()
+    confirmReset  = false
+    rebootResetAt = os.clock() + 1.6
     ctx.addLog("Sende: Drop & Reboot")
     ctx.sendSubCmd(SUB.EXEC_CMD, { 0x04 })
-  end)
-  form.addTextButton(line2, s2[2], confirmReset and "WIRKLICH LOESCHEN?" or "Flash loeschen", function()
-    if not confirmReset then
-      confirmReset = true
-      ctx.addLog("WARNUNG: Nochmal druecken!")
-      ctx.feedback("err")
-      ctx.rebuild()
-    else
-      confirmReset = false
-      ctx.addLog("Sende: Werkseinstellungen")
-      ctx.sendSubCmd(SUB.EXEC_CMD, { 0x03 })
-    end
+    invalidateScreen()
   end)
 
-  local lineDirty = form.addLine(string.format("Ungespeichert (%d)", #ctx.dirtyList))
-  form.addStaticText(lineDirty, nil, #ctx.dirtyList == 0 and "Alles gespeichert." or ctx.dirtyList[1].text)
+  -- Zeile 2: Roter Button fuer Flash-Speicher + Sicherheitsabfrage
+  if not confirmReset then
+    local line2 = form.addLine("Flash-Speicher")
+    local btnReset = form.addTextButton(line2, nil, "Config-Flash loeschen", function()
+      confirmReset = true
+      ctx.addLog("Sicherheitsabfrage: Config-Flash loeschen?")
+      ctx.feedback("err")
+      ctx.rebuild()
+      invalidateScreen()
+    end)
+    if btnReset and btnReset.color then
+      pcall(function() btnReset:color(lcd.RGB(210, 40, 40)) end)
+    end
+  else
+    local line2 = form.addLine("WIRKLICH LOESCHEN?")
+    local s2 = form.getFieldSlots(line2, { 0, 0 })
+    local btnYes = form.addTextButton(line2, s2[1], "JA, loeschen!", function()
+      confirmReset  = false
+      rebootResetAt = os.clock() + 1.6
+      ctx.addLog("Sende: Config-Flash loeschen")
+      ctx.sendSubCmd(SUB.EXEC_CMD, { 0x03 })
+      invalidateScreen()
+    end)
+    if btnYes and btnYes.color then
+      pcall(function() btnYes:color(lcd.RGB(210, 40, 40)) end)
+    end
+    form.addTextButton(line2, s2[2], "Abbrechen", function()
+      confirmReset = false
+      ctx.addLog("Loeschen abgebrochen.")
+      ctx.rebuild()
+      invalidateScreen()
+    end)
+  end
 end
+
 
 --------------------------------------------------------------------------------
 -- NAVIGATION & HILFE [?]
 --------------------------------------------------------------------------------
-local function buildHelpView()
-  local helpMap = {
-    [1] = { "Pin-Manager:", "1. GPIO 0..29 im Raster waehlen (Touch/Drehrad).", "2. Funktion waehlen & 'Senden' druecken." },
-    [2] = { "Parameter-Editor:", "1. Kategorie & Parameter waehlen.", "2. Wert anpassen & 'Senden' druecken." },
-    [3] = { "Volt & Strom:", "1-Punkt: Soll setzen -> 'P2 -> Abgleich'.", "2-Punkt: Erst 'P1: Tief/Null', dann Last -> 'P2'." },
-    [4] = { "Gyro-Kalibrierung:", "1. Horiz, Vert & Gyro0 druecken.", "2. 6 Lagen messen -> 'Abschliessen'." },
-    [5] = { "Stabi-Setup:", "Kanaele Q/H/S & Gains (0..127) setzen & senden.", "Wirkrichtung am Boden pruefen!" },
-    [6] = { "Mix Auto-Learn:", "1. '1. Mitte & Start' -> 6 Richtungen einzeln.", "2. Danach '2. Senden & Save' druecken." },
-    [7] = { "Befehle:", "Save Config = dauerhaft im RP2040 Flash speichern." }
-  }
-  local lines = helpMap[ctx.currentTab] or { "Keine Hilfe verfuegbar." }
-  for i = 1, #lines do
-    local l = form.addLine(i == 1 and "Hilfe" or "")
-    form.addStaticText(l, nil, lines[i])
+--------------------------------------------------------------------------------
+-- NAVIGATION (ECHTE 7ER-REITERLEISTE OBEN) & HILFE [?]
+--------------------------------------------------------------------------------
+local readingPinsNotice = false
+
+local function switchToTab(v)
+  if v < 1 then v = 7 elseif v > 7 then v = 1 end
+  ctx.currentTab = v
+  ctx.showHelp = false
+  confirmReset = false
+  readingPinsNotice = (v == 1)
+
+  if v == 1 then
+    ctx.addLog("Lese Pin-Belegung...")
+  elseif v == 2 then
+    paramState.loaded = false
+    filterParams()
+    ctx.addLog(string.format("Frage #%d ab...", paramState.id))
+  elseif v == 3 or v == 5 then
+    ctx.addLog("Lese Werte vom RP2040...")
+  elseif v == 7 then
+    ctx.addLog("Befehle & Flash bereit.")
   end
+
+  ctx.rebuild()
+
+  if readingPinsNotice then
+    ctx.setStatusText("Lese Pin-Belegung vom RP2040...")
+  end
+
+  -- Erst NACH ctx.rebuild() den Bus-Abruf starten, damit form.clear() ihn nicht verschluckt!
+  if v == 1 or v == 3 or v == 5 then
+    if screensMod and screensMod.onTabEnter then
+      screensMod.onTabEnter(ctx, v)
+    end
+  elseif v == 2 and paramState.id > 0 then
+    ctx.sendSubCmd(SUB.GET_VAL, { paramState.id })
+  end
+
+  invalidateScreen()
 end
+
+
+local function buildHelpView()
+
+end
+
+local function drawHelpBox()
+  local w, h = lcd.getWindowSize()
+  local topY = 120
+  local boxH = h - topY - 4
+  if boxH < 80 then return end
+
+  local helpPages = {
+    [1] = {
+      title = "Hilfe: Pin-Manager (GPIO 0..29)",
+      lines = {
+        "1. Waehle im Raster unten einen Pin (GPIO 0..29) per Touch oder Drehrad.",
+        "2. Farbcodes: Blau = belegt, Gruen = ausgewaehlt, Rot = Doppelbelegung!",
+        "3. Waehle unter 'Wahl' die gewuenschte Funktion (oder 'Frei') und",
+        "   druecke auf 'Senden' (uebernimmt den Wert ins RP2040-RAM).",
+        "4. Danach im Reiter 'Bef' auf 'Save & Reboot' druecken, um dauerhaft",
+        "   im Flash zu speichern. Mit 'Lesen' aktualisierst du alle 30 GPIOs."
+      }
+    },
+    [2] = {
+      title = "Hilfe: Parameter-Editor",
+      lines = {
+        "1. Waehle oben die Kategorie (z. B. System, GPS, Vario, Servo, Stabi).",
+        "2. Waehle den Parameter aus – der aktuelle Wert wird automatisch geladen.",
+        "3. Diskrete Werte (Protokoll, Pins, Kanaele) erscheinen als Klartext-Liste,",
+        "   Zahlenwerte als direktes Eingabefeld mit Min/Max-Grenzen.",
+        "4. Mit 'Senden' wird der neue Wert ins RAM geschrieben (danach unter",
+        "   'Bef' dauerhaft im Flash speichern)."
+      }
+    },
+    [3] = {
+      title = "Hilfe: Volt- & Strom-Abgleich",
+      lines = {
+        "1. Sensor-Eingang (Volt 1..4 oder Strom) auswaehlen.",
+        "2. 1-Punkt-Abgleich: Echte Spannung/Strom mit Multimeter messen,",
+        "   als Sollwert eintragen und 'P2 -> Abgleich' druecken.",
+        "3. 2-Punkt-Abgleich (fuer exakte Nullpunkt- & Steigungskorrektur):",
+        "   Erst ohne Last 'P1: Tief/Null', dann unter Last Sollwert + 'P2'.",
+        "4. Anschliessend unter 'Bef' -> 'Save & Reboot' sichern."
+      }
+    },
+    [4] = {
+      title = "Hilfe: MPU6050 Gyro- & Lagen-Kalibrierung",
+      lines = {
+        "1. Modell waagerecht ausrichten und 'Horiz' druecken.",
+        "2. Nase senkrecht nach oben halten (90 Grad) und 'Vert' druecken.",
+        "3. Modell ruhig liegen lassen und 'Gyro0' (Ruhe-Offset) druecken.",
+        "4. Fuer den 6-Lagen-Abgleich alle 6 Seiten nacheinander ruhig auflegen",
+        "   und jeweils messen – danach 'Abschliessen' & 'Save & Reboot'."
+      }
+    },
+    [5] = {
+      title = "Hilfe: Stabi-Setup (Kanaele & Gains)",
+      lines = {
+        "1. Ordne die RC-Kanaele fuer Quer (Q), Hoehe (H), Seite (S) sowie den",
+        "   Modus-/Gain-Schalter zu (255 = deaktiviert).",
+        "2. Stelle die Empfindlichkeit (Gains 0..127) fuer alle 3 Achsen ein.",
+        "3. Nach 'Senden' & 'Save & Reboot' unbedingt am Boden pruefen, ob",
+        "   die Ruder bei Fluglage-Aenderung in die richtige Richtung gegensteuern!"
+      }
+    },
+    [6] = {
+      title = "Hilfe: Mix Auto-Learn (Delta / V-Leitwerk / Flaperon)",
+      lines = {
+        "1. Alle Knueppel in Neutralstellung lassen und '1. Mitte & Start' druecken.",
+        "2. Nacheinander jede der 6 Steuerrichtungen voll ausschlagen und jeweils",
+        "   einlernen, damit oXs die Mischer-Anteile automatisch erkennt.",
+        "3. Danach '2. Senden & Save' druecken, um die Matrix zu speichern."
+      }
+    },
+    [7] = {
+      title = "Hilfe: Befehle & Flash-Speicher",
+      lines = {
+        "- Save & Reboot: Speichert alle geaenderten Werte dauerhaft im Flash",
+        "  des RP2040 und startet den Sensor neu.",
+        "- Drop & Reboot: Verwirft alle ungespeicherten RAM-Aenderungen und",
+        "  laedt wieder den letzten gespeicherten Stand aus dem Flash.",
+        "- Config-Flash loeschen: Setzt den Flash-Speicher nach Sicherheitsabfrage",
+        "  auf die Standardwerte der geflashten .uf2-Firmware zurueck."
+      }
+    }
+  }
+
+  local page = helpPages[ctx.currentTab] or helpPages[1]
+
+  -- Deckender Hintergrund direkt ab der ersten Trennlinie (topY = 96)
+  lcd.color(lcd.RGB(20, 24, 32))
+  lcd.drawFilledRectangle(6, topY, w - 12, boxH)
+  lcd.color(lcd.RGB(0, 140, 235))
+  lcd.drawRectangle(6, topY, w - 12, boxH)
+
+  -- Titelzeile
+  lcd.font(FONT_STD)
+  lcd.color(lcd.RGB(90, 195, 255))
+  lcd.drawText(14, topY + 8, page.title, LEFT)
+  lcd.color(lcd.RGB(60, 75, 95))
+  lcd.drawLine(12, topY + 34, w - 12, topY + 34)
+
+  -- Hilfetext-Zeilen
+  lcd.font(FONT_S)
+  lcd.color(lcd.RGB(235, 240, 248))
+  local lineH = 22
+  for i = 1, #page.lines do
+    lcd.drawText(14, topY + 42 + (i - 1) * lineH, page.lines[i], LEFT)
+  end
+
+  -- Fusszeile
+  lcd.color(lcd.RGB(250, 200, 40))
+  lcd.drawText(14, topY + boxH - 24, "Hinweis: Tippe oben rechts auf [X] oder auf einen Reiter, um die Hilfe zu schliessen.", LEFT)
+end
+
 
 function ctx.rebuild()
   form.clear()
 
-  local tabTitles = { "Pins", "Param", "Volt", "Gyro", "Stabi", "Mix", "Befehle" }
-  local tabChoices = {}
-  for i = 1, #tabTitles do
-    local label = tabTitles[i]
-    if i == 7 and #ctx.dirtyList > 0 then label = label .. " (!)" end
-    tabChoices[#tabChoices + 1] = { label, i }
-  end
-
-  local navLine = form.addLine("Bereich")
-  local navSlots = form.getFieldSlots(navLine, { 0, 56 })
-  form.addChoiceField(navLine, navSlots[1], tabChoices,
-    function() return ctx.currentTab end,
-    function(v)
-      ctx.currentTab = v
-      ctx.showHelp = false
-      confirmReset = false
-      if v == 1 then
-        ctx.addLog("Lese Pin-Belegung...")
-        if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, 1) end
-      elseif v == 2 then
-        paramState.loaded = false
-        filterParams()
-        ctx.addLog(string.format("Frage #%d ab...", paramState.id))
-      elseif v == 3 or v == 5 then
-        ctx.addLog("Lese Werte vom RP2040...")
-        if screensMod and screensMod.onTabEnter then screensMod.onTabEnter(ctx, v) end
-      elseif v == 7 then
-        ctx.addLog("Befehle & Flash bereit.")
-      end
-      ctx.rebuild()
-      invalidateScreen()
-    end
-  )
-  form.addTextButton(navLine, navSlots[2], ctx.showHelp and "X" or "?", function()
-    ctx.showHelp = not ctx.showHelp
-    ctx.rebuild()
-    invalidateScreen()
-  end)
+  local navLine = form.addLine("")
+  form.addStaticText(navLine, nil, "")
 
   local leftLabel = "RP2040"
   if ctx.currentTab == 1 and not ctx.showHelp and screensMod and screensMod.getPinLeftLabel then
@@ -640,6 +808,10 @@ function ctx.rebuild()
     buildCommandsTab()
   elseif screensMod and screensMod.buildTab then
     screensMod.buildTab(ctx, ctx.currentTab)
+  end
+
+  if readingPinsNotice and ctx.currentTab == 1 then
+    ctx.setStatusText("Lese Pin-Belegung vom RP2040...")
   end
 end
 
@@ -663,6 +835,9 @@ local function readInt32(buf, pos)
 end
 
 local function onIncomingMessage(subCmd, data)
+  if subCmd == SUB.PINS_REPLY then
+    readingPinsNotice = false
+  end
   if subCmd == SUB.VAL_REPLY or subCmd == SUB.PINS_REPLY or subCmd == SUB.STATUS_MSG then
     spRetryLeft = 0
   end
@@ -744,7 +919,14 @@ local function pollSport()
       local b3    = math.floor(val / 16777216) % 256
 
       if b0 == 0x00 and b2 == SUB.PONG and b3 == 0xAA then
-        -- Keep-Alive PONG still ignorieren
+        -- Kanal ist jetzt sicher offen -> Start-Pin-Scan sofort ausloesen!
+        if bootStage == 0 then
+          bootStage = 1
+          ctx.addLog("Kanal offen: Lade Pins...")
+          if screensMod and screensMod.onTabEnter then
+            screensMod.onTabEnter(ctx, 1)
+          end
+        end
       elseif b0 == 0x00 then
         if b2 == SUB.VAL_REPLY and spReqParamId > 0 and b3 ~= spReqParamId then
           spExpectedLen  = 0
@@ -756,15 +938,19 @@ local function pollSport()
           if spExpectedLen > 0 and spExpectedLen ~= b1 then
             spRxSlots = {}
           end
-          spExpectedLen  = b1
-          spNeededSlots  = (spExpectedLen <= 2) and 1 or (1 + math.ceil((spExpectedLen - 2) / 3))
-          spRxDeadline   = os.clock() + 4.5
-          nextGapCheckAt = os.clock() + 0.90
-          spRxSlots[0]   = { b2, b3 }
+          spExpectedLen = b1
+          spNeededSlots = (spExpectedLen <= 2) and 1 or (1 + math.ceil((spExpectedLen - 2) / 3))
+          spRxDeadline  = os.clock() + 3.5
+          if b2 == SUB.VAL_REPLY or b2 == SUB.PINS_REPLY then
+            nextGapCheckAt = os.clock() + 0.90
+          else
+            nextGapCheckAt = 0
+          end
+          spRxSlots[0] = { b2, b3 }
         end
       elseif spExpectedLen > 0 and b0 >= 1 and b0 < spNeededSlots then
         spRxSlots[b0] = { b1, b2, b3 }
-        if b0 == (spNeededSlots - 1) then
+        if b0 == (spNeededSlots - 1) and nextGapCheckAt > 0 then
           nextGapCheckAt = os.clock() + 0.12
         end
       end
@@ -825,21 +1011,22 @@ local function detectActiveLink()
 end
 
 local function create()
-  bootStage      = 0
-  bootTime       = os.clock() + 0.9
-  statusField    = nil
-  spTxQueue      = {}
-  spExpectedLen  = 0
-  spNeededSlots  = 0
-  spRxSlots      = {}
-  spRxDeadline   = 0
-  spReqParamId   = 0
-  nextGapCheckAt = 0
-  nextKeepAlive  = os.clock() + 0.1
-  uiDirty        = false
-  ctx.currentTab = 1
-  ctx.showHelp   = false
-  confirmReset   = false
+  bootStage         = 0
+  bootTime          = os.clock() + 0.9
+  readingPinsNotice = true
+  statusField       = nil
+  spTxQueue         = {}
+  spExpectedLen     = 0
+  spNeededSlots     = 0
+  spRxSlots         = {}
+  spRxDeadline      = 0
+  spReqParamId      = 0
+  nextGapCheckAt    = 0
+  nextKeepAlive     = os.clock() + 0.1
+  uiDirty           = false
+  ctx.currentTab    = 1
+  ctx.showHelp      = false
+  confirmReset      = false
 
   langData   = loadModule("lang_de.lua") or {}
   L          = langData.main or {}
@@ -882,19 +1069,30 @@ local function close(widget)
 end
 
 local lastParamAutoReq = 0
+local lastPinsAutoReq  = 0
 
 local function wakeup(widget)
   if sportSensor then pollSport() end
   if crsfSensor then pollCrsf() end
 
-  if bootStage == 0 and os.clock() >= bootTime then
+  if bootStage == 0 and os.clock() >= (bootTime + 0.9) then
     bootStage = 1
+    readingPinsNotice = true
     if screensMod and screensMod.onTabEnter then
       screensMod.onTabEnter(ctx, 1)
     end
   end
 
-  -- Automatische Nachfrage im Param-Tab (wie im Original), falls ein Wechsel-Klick verschluckt wurde
+  -- Automatische Nachfrage im Pin-Tab NUR, wenn kein Sendebefehl auf Bestaetigung wartet (spRetryLeft == 0)
+  if ctx.currentTab == 1 and not ctx.showHelp and readingPinsNotice then
+    if spExpectedLen == 0 and #spTxQueue == 0 and spRetryLeft == 0 and (os.clock() - lastPinsAutoReq) > 1.8 then
+      lastPinsAutoReq = os.clock()
+      ctx.sendSubCmd(SUB.GET_PINS, { 0 })
+    end
+  else
+    lastPinsAutoReq = os.clock()
+  end
+
   if ctx.currentTab == 2 and not ctx.showHelp and not paramState.loaded and paramState.id > 0 then
     if spExpectedLen == 0 and #spTxQueue == 0 and (os.clock() - lastParamAutoReq) > 1.3 then
       lastParamAutoReq = os.clock()
@@ -905,8 +1103,9 @@ local function wakeup(widget)
   end
 
   if activeBus == "sport" and sportSensor then
-    if spExpectedLen == 0 and #spTxQueue == 0 and os.clock() >= nextKeepAlive then
-      nextKeepAlive = os.clock() + 0.80
+    local pingDelay = (bootStage == 0) and 0.35 or 0.80
+    if spExpectedLen == 0 and #spTxQueue == 0 and spRetryLeft == 0 and os.clock() >= nextKeepAlive then
+      nextKeepAlive = os.clock() + pingDelay
       rawPushSport(SUB.PING, { 0x55 })
     end
   end
@@ -930,6 +1129,11 @@ local function wakeup(widget)
     nextGapCheckAt = 0
   end
 
+  if rebootResetAt > 0 and os.clock() >= rebootResetAt then
+    rebootResetAt = 0
+    uiDirty = true
+  end
+
   if uiDirty and spExpectedLen == 0 then
     uiDirty = false
     ctx.rebuild()
@@ -938,9 +1142,9 @@ local function wakeup(widget)
 
   if #spTxQueue > 0 and sportSensor then
     local item = spTxQueue[1]
-    if item[5] and (os.clock() - item[5]) > 3.0 then
+    if item[5] and (os.clock() - item[5]) > 3.5 then
       table.remove(spTxQueue, 1)
-    elseif (os.clock() - lastSpTx) >= 0.05 then
+    elseif (os.clock() - lastSpTx) >= 0.14 then
       local ok, res = pcall(function()
         return sportSensor:pushFrame({
           physId = item[1],
@@ -956,13 +1160,8 @@ local function wakeup(widget)
     end
   elseif #spTxQueue == 0 and spRetryLeft > 0 and spRetryCmd and os.clock() >= spRetryTime then
     spRetryLeft = spRetryLeft - 1
-    spRetryTime = os.clock() + 1.4
-    local body = { spRetryCmd.subCmd }
-    if spRetryCmd.extra then
-      for i = 1, #spRetryCmd.extra do body[#body + 1] = spRetryCmd.extra[i] end
-    end
-    local w0 = toSigned32((#body * 256) + ((body[1] or 0) * 65536) + ((body[2] or 0) * 16777216))
-    spTxQueue[#spTxQueue + 1] = { 0x1B, 0x31, 0x52F0, w0, os.clock() }
+    spRetryTime = os.clock() + 0.85
+    rawPushSport(spRetryCmd.subCmd, spRetryCmd.extra)
   end
 
   if ctx.currentTab == 6 and not ctx.showHelp and screensMod and screensMod.wakeupMix then
@@ -971,18 +1170,144 @@ local function wakeup(widget)
 end
 
 
+local function drawTopTabBar()
+  local w, _ = lcd.getWindowSize()
+  local barY = 4
+  local barH = 38
+  local helpW = 48
+  local tabsAreaW = w - helpW - 14
+  local tabW = math.floor(tabsAreaW / 7)
+  local labels = { "Pins", "Param", "Volt", "Gyro", "Stabi", "Mix", (#ctx.dirtyList > 0) and "Bef!" or "Bef" }
+
+  lcd.font(FONT_S)
+  for i = 1, 7 do
+    local x = 6 + (i - 1) * tabW
+    local isActive = (ctx.currentTab == i and not ctx.showHelp)
+    local isDirtyBef = (i == 7 and #ctx.dirtyList > 0)
+
+    if isActive then
+      lcd.color(isDirtyBef and lcd.RGB(230, 120, 0) or lcd.RGB(0, 110, 210))
+    elseif isDirtyBef then
+      lcd.color(lcd.RGB(235, 165, 10))
+    else
+      lcd.color(lcd.RGB(48, 54, 66))
+    end
+    lcd.drawFilledRectangle(x, barY, tabW - 2, barH)
+
+    lcd.color(isActive and lcd.RGB(255, 255, 255) or lcd.RGB(130, 140, 155))
+    lcd.drawRectangle(x, barY, tabW - 2, barH)
+
+    lcd.color((isDirtyBef and not isActive) and lcd.RGB(15, 15, 15) or lcd.RGB(255, 255, 255))
+    lcd.drawText(x + math.floor((tabW - 2) / 2), barY + 9, labels[i], CENTERED)
+  end
+
+  local hx = 6 + 7 * tabW + 2
+  lcd.color(ctx.showHelp and lcd.RGB(210, 60, 60) or lcd.RGB(60, 68, 82))
+  lcd.drawFilledRectangle(hx, barY, helpW, barH)
+  lcd.color(lcd.RGB(200, 210, 225))
+  lcd.drawRectangle(hx, barY, helpW, barH)
+  lcd.color(lcd.RGB(255, 255, 255))
+  lcd.drawText(hx + math.floor(helpW / 2), barY + 9, ctx.showHelp and "X" or "?", CENTERED)
+end
+
 local function paint(widget)
-  if screensMod and screensMod.paint then
+  if ctx.showHelp then
+    drawHelpBox()
+    drawTopTabBar()
+    return
+  end
+
+  if ctx.currentTab == 7 then
+    local w, h = lcd.getWindowSize()
+    local topY = 240
+    local boxH = h - topY - 6
+    if boxH >= 50 then
+      local cnt = #ctx.dirtyList
+      lcd.color(lcd.RGB(26, 30, 38))
+      lcd.drawFilledRectangle(10, topY, w - 20, boxH)
+      lcd.color(cnt > 0 and lcd.RGB(250, 200, 30) or lcd.RGB(0, 210, 100))
+      lcd.drawRectangle(10, topY, w - 20, boxH)
+
+      lcd.font(FONT_STD)
+      lcd.color(cnt > 0 and lcd.RGB(250, 200, 30) or lcd.RGB(0, 220, 110))
+      local title = (cnt == 0)
+        and "Ungespeicherte Aenderungen: Keine (Flash aktuell)"
+        or string.format("Ungespeicherte Aenderungen (%d / max. 10):", math.min(cnt, 10))
+      lcd.drawText(18, topY + 6, title, LEFT)
+
+      lcd.font(FONT_S)
+      if cnt == 0 then
+        lcd.color(lcd.RGB(185, 195, 210))
+        lcd.drawText(18, topY + 28, "Alle geaenderten Pins und Parameter sind gespeichert.", LEFT)
+        lcd.drawText(18, topY + 46, "Neue Aenderungen erscheinen hier vor 'Save & Reboot'.", LEFT)
+      else
+        local colW = math.floor((w - 36) / 2)
+        local shown = math.min(cnt, 10)
+        for i = 1, shown do
+          local col = (i <= 5) and 0 or 1
+          local row = (i <= 5) and (i - 1) or (i - 6)
+          local item = ctx.dirtyList[i]
+          local txt = item.text
+          local pId = tonumber(string.match(item.key or "", "^P(%d+)$"))
+          if pId then
+            local pName = getParamNameById(pId)
+            if pName then
+              txt = string.format("#%d %s: %s", pId, pName, string.match(item.text, "=%s*(.+)$") or "")
+            end
+          end
+          lcd.color(lcd.RGB(240, 245, 255))
+          lcd.drawText(18 + col * colW, topY + 28 + row * 17, string.format("%d. %s", i, txt), LEFT)
+        end
+      end
+    end
+  elseif screensMod and screensMod.paint then
     screensMod.paint(ctx)
   end
+
+  drawTopTabBar()
 end
 
 local function event(widget, category, value, x, y)
+  -- Nur beim Loslassen (TOUCH_END) in der obersten Zeile (y <= 46) umschalten
+  if category == EVT_TOUCH and value == TOUCH_END and x and y and y >= 0 and y <= 46 then
+    local w, _ = lcd.getWindowSize()
+    local helpW = 48
+    local tabsAreaW = w - helpW - 14
+    local tabW = math.floor(tabsAreaW / 7)
+    local hx = 6 + 7 * tabW + 2
+
+    if x >= hx and x <= (hx + helpW) then
+      ctx.showHelp = not ctx.showHelp
+      ctx.rebuild()
+      invalidateScreen()
+      return true
+    end
+
+    for i = 1, 7 do
+      local tx = 6 + (i - 1) * tabW
+      if x >= tx and x <= (tx + tabW - 2) then
+        switchToTab(i)
+        return true
+      end
+    end
+  end
+
+  if category == EVT_KEY then
+    if value == KEY_PAGE_NEXT then
+      switchToTab(ctx.currentTab + 1)
+      return true
+    elseif value == KEY_PAGE_PREV then
+      switchToTab(ctx.currentTab - 1)
+      return true
+    end
+  end
+
   if screensMod and screensMod.event then
     return screensMod.event(ctx, category, value, x, y)
   end
   return false
 end
+
 
 local function init()
   local icon = lcd.loadMask("/bitmaps/system/mask_lua.png")
