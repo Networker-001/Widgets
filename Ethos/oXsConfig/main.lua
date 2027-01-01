@@ -477,19 +477,20 @@ local function buildParamTab()
     end
   )
 
-  local lineInfo = form.addLine("Aktuell / Info")
+  local lineInfo = form.addLine("")
+  --local lineInfo = form.addLine("Aktuell / Info")
   if paramState.loaded then
     local valTxt = formatScaledVal(paramState.val, paramState.scale, paramState.unit)
     local isDisc = (enumOptions[tostring(paramState.id)] ~= nil) or (paramState.pType == 5) or isPinParam(paramState.id) or isChannelParam(paramState.id)
     if isDisc then
-      form.addStaticText(lineInfo, nil, string.format("#%d = %s (Auswahl-Liste)", paramState.id, valTxt))
+      --form.addStaticText(lineInfo, nil, string.format("#%d = %s (Auswahl-Liste)", paramState.id, valTxt))
     else
       local minTxt = formatScaledVal(paramState.minVal, paramState.scale, "")
       local maxTxt = formatScaledVal(paramState.maxVal, paramState.scale, "")
-      form.addStaticText(lineInfo, nil, string.format("#%d = %s [%s .. %s]", paramState.id, valTxt, minTxt, maxTxt))
+      --form.addStaticText(lineInfo, nil, string.format("#%d = %s [%s .. %s]", paramState.id, valTxt, minTxt, maxTxt))
     end
   else
-    form.addStaticText(lineInfo, nil, string.format("ID #%d (warte auf Antwort...)", paramState.id))
+    --form.addStaticText(lineInfo, nil, string.format("ID #%d (warte auf Antwort...)", paramState.id))
   end
 
   local enumOpts = getEnumOptionsForParam(paramState.id, paramState.pType)
@@ -579,7 +580,7 @@ local function buildCommandsTab()
     ctx.sendSubCmd(SUB.EXEC_CMD, { 0x02 })
     invalidateScreen()
   end)
-  form.addTextButton(line1, s1[2], "Drop & Reboot", function()
+  form.addTextButton(line1, s1[2], "Reboot", function()
     confirmReset  = false
     rebootResetAt = os.clock() + 1.6
     ctx.addLog("Sende: Drop & Reboot")
@@ -749,8 +750,8 @@ local function drawHelpBox()
         "  des RP2040 und startet den Sensor neu.",
         "- Drop & Reboot: Verwirft alle ungespeicherten RAM-Aenderungen und",
         "  laedt wieder den letzten gespeicherten Stand aus dem Flash.",
-        "- Config-Flash loeschen: Setzt den Flash-Speicher nach Sicherheitsabfrage",
-        "  auf die Standardwerte der geflashten .uf2-Firmware zurueck."
+        "- Config-Flash loeschen: Loescht den RP2040 nach Sicherheitsabfrage",
+        "  komplett."
       }
     }
   }
