@@ -17,8 +17,8 @@
 #   - RTN / Exit            : Tool beenden                                         #
 #                                                                                  #
 #   INSTALLATION (ETHOS):                                                          #
-#   Ordner "alltel" mit dieser "main.lua" auf der SD-Karte unter                   #
-#   /scripts/alltel/main.lua ablegen. Danach erscheint "AllTelemetry" im           #
+#   Ordner "AllTelSys" mit dieser "main.lua" auf der SD-Karte unter                #
+#   /scripts/AllTelSys/main.lua ablegen. Danach erscheint "AllTelemetry" im        #
 #   System-Menue der Fernsteuerung.                                                #
 #                                                                                  #
 ####################################################################################
